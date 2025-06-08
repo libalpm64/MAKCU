@@ -1,0 +1,35 @@
+{
+    "SPI": {
+      "start": "0x01",
+      "stop": "0x02",
+      "reset": "0xFF"
+    },
+    "COM": {
+      "status": "STATUS_CMD",
+      "reset": "RESET_CMD",
+      "set_mode": "MODE_CMD"
+    },
+    "HID": {
+      "km.moveto": "km.moveto",
+      "km.getpos": "km.getpos",
+      "km.left(1)": "km.left(1)",
+      "km.left(0)": "km.left(0)",
+      "km.right(1)": "km.right(1)",
+      "km.right(0)": "km.right(0)",
+      "km.middle(1)": "km.middle(1)",
+      "km.middle(0)": "km.middle(0)",
+      "km.side1(1)": "km.side1(1)",
+      "km.side1(0)": "km.side1(0)",
+      "km.side2(1)": "km.side2(1)",
+      "km.side2(0)": "km.side2(0)",
+      "km.wheel": "km.wheel"
+    },
+    "USB": {
+      "USB_HELLO": "USB_HELLO",
+      "USB_GOODBYE": "USB_GOODBYE",
+      "USB_ISNULL": "USB_ISNULL",
+      "USB_sendDeviceInfo": "USB_sendDeviceInfo",
+      "USB_sendDescriptorDevice": "USB_sendDescriptorDevice"
+    }
+  }
+  
