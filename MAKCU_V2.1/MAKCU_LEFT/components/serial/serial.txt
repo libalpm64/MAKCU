@@ -1,0 +1,1007 @@
+#include "Serial.h"
+
+
+// ========================================
+// Constants and Definitions
+// ========================================
+
+const uint8_t STANDARD_HEADER[FRAME_HEADER_SIZE] = {0xDE, 0xAD};
+const uint8_t LEGACY_HEADER[FRAME_HEADER_SIZE] = { 'k', 'm'};
+const uint8_t EP0_HEADER[FRAME_HEADER_SIZE] = {0xBE, 0xEF};
+
+#define RX_BUFFER_SIZE 2048
+
+
+// ========================================
+// Semaphores and Task Handles
+// ========================================
+
+
+SemaphoreHandle_t ledFlashSemaphore;
+TaskHandle_t LedFlash = NULL;
+
+
+static const char *TAG = "SERIAL_SETUP";
+
+const int UART_0_RX = UART_PIN_NO_CHANGE;
+const int UART_0_TX = UART_PIN_NO_CHANGE;
+const int UART_1_RX = GPIO_NUM_1;
+const int UART_1_TX = GPIO_NUM_2;
+int UART_0_SPEED = 115200;
+int UART_1_SPEED = 5000000;
+
+portMUX_TYPE uart0_send_mux = portMUX_INITIALIZER_UNLOCKED;
+
+
+// ========================================
+// Queue Handles
+// ========================================
+
+QueueHandle_t uart0_rx_events;
+QueueHandle_t uart0_send_queue;
+QueueHandle_t uart1_rx_events;
+QueueHandle_t uart1_send_queue;
+
+
+// ========================================
+// Button ISR Handler
+// ========================================
+
+void IRAM_ATTR buttonIsrHandler(void *arg) {
+    static bool shouldTrigger = true;
+    static uint32_t lastPressTime = 0;
+
+    uint32_t currentTime = xTaskGetTickCountFromISR() * portTICK_PERIOD_MS;
+
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
+    if (shouldTrigger && (currentTime - lastPressTime) > DEBOUNCE_TIME) {
+        xTaskNotifyFromISR(LedFlash, 0, eNoAction, &xHigherPriorityTaskWoken);
+        lastPressTime = currentTime;
+    }
+
+    shouldTrigger = !shouldTrigger;
+
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+}
+
+// ========================================
+// Button Configuration
+// ========================================
+
+void setupButtonISR() {
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << BUTTON_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_NEGEDGE,
+    };
+    gpio_config(&io_conf);
+
+    gpio_install_isr_service(0);
+    gpio_isr_handler_add(BUTTON_GPIO, buttonIsrHandler, NULL);
+    if (logger.current_level >= INFO) {
+        const char *msg = "Button ISR configured";
+        log_message(INFO, __func__, (const uint8_t *)msg, strlen(msg));
+    }
+}
+
+
+
+void print_hex(const char *label, const uint8_t *data, size_t length) {
+    if (label) {
+        printf("%s:\n", label);
+    }
+    for (size_t i = 0; i < length; i++) {
+        printf("%02X ", data[i]);
+        // Print a newline after every 16 bytes for better readability
+        if ((i + 1) % 16 == 0) {
+            printf("\n");
+        }
+    }
+    if (length % 16 != 0) {
+        printf("\n"); // Add a newline at the end if not already printed
+    }
+}
+
+
+void uart0_in(void *pvParameters) {
+    uart_port_t uart_num = UART_NUM_0;
+    uart_event_t event;
+    uint8_t *data_buffer = (uint8_t *) malloc(RX_BUFFER_SIZE);
+    if (data_buffer == NULL) {
+        if (logger.current_level >= ERROR) {
+            const char *msg = "UART0: Failed to allocate data buffer.";
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        vTaskDelete(NULL);
+    }
+
+    uint8_t *process_buffer = (uint8_t *) malloc(MAX_FRAME_SIZE * 2);
+    if (process_buffer == NULL) {
+        if (logger.current_level >= ERROR) {
+            const char *msg = "UART0: Failed to allocate process buffer.";
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        free(data_buffer);
+        vTaskDelete(NULL);
+    }
+    size_t process_buffer_len = 0;
+
+    while (1) {
+        if (xQueueReceive(uart0_rx_events, &event, portMAX_DELAY)) {
+            switch (event.type) {
+                case UART_DATA: {
+                    int len = uart_read_bytes(uart_num, data_buffer, event.size, portMAX_DELAY);
+                    if (logger.current_level >= DEBUG) {
+                        char msg_buffer[64];
+                        snprintf(msg_buffer, sizeof(msg_buffer), "UART0: Read %d bytes from UART.", len);
+                        log_message(DEBUG, __func__, (const uint8_t *)msg_buffer, strlen(msg_buffer));
+                    }
+
+                    if (len > 0) {
+                        if (process_buffer_len + len > MAX_FRAME_SIZE * 2) {
+                            if (logger.current_level >= WARNING) {
+                                char msg_buffer[64];
+                                snprintf(msg_buffer, sizeof(msg_buffer), "UART0: Process buffer overflow. Discarding %d bytes.", len);
+                                log_message(WARNING, __func__, (const uint8_t *)msg_buffer, strlen(msg_buffer));
+                            }
+                            continue;
+                        }
+
+                        memcpy(process_buffer + process_buffer_len, data_buffer, len);
+                        process_buffer_len += len;
+                        size_t processed = 0;
+
+                        while (1) {
+                            if (process_buffer_len - processed < FRAME_HEADER_SIZE) {
+                                break;
+                            }
+                            if (memcmp(&process_buffer[processed], STANDARD_HEADER, FRAME_HEADER_SIZE) == 0) {
+                                if (process_buffer_len - processed < FRAME_HEADER_SIZE + LENGTH_SIZE) {
+                                    break;
+                                }
+                                uint16_t frameSize = process_buffer[processed + FRAME_HEADER_SIZE] |
+                                                     (process_buffer[processed + FRAME_HEADER_SIZE + 1] << 8);
+
+                                if (logger.current_level >= DEBUG) {
+                                    char msg_buffer[64];
+                                    snprintf(msg_buffer, sizeof(msg_buffer), "UART0: Detected frame size: %u.", frameSize);
+                                    log_message(DEBUG, __func__, (const uint8_t *)msg_buffer, strlen(msg_buffer));
+                                }
+
+                                if (frameSize > MAX_FRAME_SIZE) {
+                                    if (logger.current_level >= ERROR) {
+                                        char msg_buffer[64];
+                                        snprintf(msg_buffer, sizeof(msg_buffer), "UART0: Invalid frame size %u. Discarding frame.", frameSize);
+                                        log_message(ERROR, __func__, (const uint8_t *)msg_buffer, strlen(msg_buffer));
+                                    }
+                                    processed += FRAME_HEADER_SIZE;
+                                    continue;
+                                }
+
+                                size_t total_frame_size = FRAME_HEADER_SIZE + LENGTH_SIZE + frameSize;
+
+                                if (process_buffer_len - processed < total_frame_size) {
+                                    break;
+                                }
+
+                                uint8_t frame_data[MAX_FRAME_SIZE];
+                                memcpy(frame_data, &process_buffer[processed + FRAME_HEADER_SIZE + LENGTH_SIZE], frameSize);
+                                
+                                if (logger.current_level >= DEBUG) {
+                                    char msg_buffer[64];
+                                    snprintf(msg_buffer, sizeof(msg_buffer), "UART0: Copied %u bytes of frame data directly.", frameSize);
+                                    log_message(DEBUG, __func__, (const uint8_t *)msg_buffer, strlen(msg_buffer));
+                                }
+
+                                Serial0_RX(frame_data, frameSize);
+
+                                if (logger.current_level >= DEBUG) {
+                                    const char *msg = "UART0: Frame processed by Serial0_RX.";
+                                    log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+                                }
+
+                                processed += total_frame_size;
+                            }
+                            else if (memcmp(&process_buffer[processed], LEGACY_HEADER, FRAME_HEADER_SIZE) == 0) {
+                                size_t terminator_index = processed + FRAME_HEADER_SIZE;
+                                bool found_terminator = false;
+                                while (terminator_index < process_buffer_len) {
+                                    if (process_buffer[terminator_index] == '\r') {
+                                        found_terminator = true;
+                                        break;
+                                    }
+                                    terminator_index++;
+                                }
+
+                                if (!found_terminator) {
+                                    break;
+                                }
+
+                                size_t payload_length = terminator_index - (processed + FRAME_HEADER_SIZE);
+                                
+                                if (logger.current_level >= DEBUG) {
+                                    char msg_buffer[128];
+                                    snprintf(msg_buffer, sizeof(msg_buffer), "UART0: Found frame terminator at offset %zu. Payload length: %zu.", 
+                                           terminator_index - processed, payload_length);
+                                    log_message(DEBUG, __func__, (const uint8_t *)msg_buffer, strlen(msg_buffer));
+                                }
+
+                                if (payload_length > MAX_FRAME_SIZE) {
+                                    if (logger.current_level >= ERROR) {
+                                        char msg_buffer[128];
+                                        snprintf(msg_buffer, sizeof(msg_buffer), "UART0: Payload too large for legacy frame (%zu bytes). Discarding.", payload_length);
+                                        log_message(ERROR, __func__, (const uint8_t *)msg_buffer, strlen(msg_buffer));
+                                    }
+                                    processed += FRAME_HEADER_SIZE + payload_length + 1;
+                                    continue;
+                                }
+
+                                uint8_t frame_data[MAX_FRAME_SIZE];
+                                memcpy(frame_data, &process_buffer[processed + FRAME_HEADER_SIZE], payload_length);
+                                
+                                if (logger.current_level >= DEBUG) {
+                                    char msg_buffer[128];
+                                    snprintf(msg_buffer, sizeof(msg_buffer), "UART0: Copied %zu bytes of legacy frame data directly.", payload_length);
+                                    log_message(DEBUG, __func__, (const uint8_t *)msg_buffer, strlen(msg_buffer));
+                                }
+
+                                KM_Command(frame_data, payload_length);
+                    
+                                if (logger.current_level >= DEBUG) {
+                                    const char *msg = "UART0: Legacy frame processed by KM_Command.";
+                                    log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+                                }
+
+                                processed += FRAME_HEADER_SIZE + payload_length + 1;
+                            }
+                            else {
+
+                                if (logger.current_level >= WARNING) {
+                                    char msg_buffer[64];
+                                    snprintf(msg_buffer, sizeof(msg_buffer), "UART0: Invalid header detected. Skipping %d bytes.", FRAME_HEADER_SIZE);
+                                    log_message(WARNING, __func__, (const uint8_t *)msg_buffer, strlen(msg_buffer));
+                                }
+                                processed += FRAME_HEADER_SIZE;
+                            }
+                        }
+
+                        if (processed > 0) {
+                            if (processed < process_buffer_len) {
+                                memmove(process_buffer, process_buffer + processed, process_buffer_len - processed);
+                            }
+                            process_buffer_len -= processed;
+                        }
+                    }
+                    break;
+
+                case UART_FIFO_OVF:
+                    if (logger.current_level >= ERROR) {
+                        const char *msg = "UART0: FIFO Overflow. Flushing input.";
+                        log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    uart_flush_input(uart_num);
+                    process_buffer_len = 0;
+                    
+                    if (logger.current_level >= DEBUG) {
+                        const char *msg = "UART0: Process buffer reset to 0 after FIFO overflow.";
+                        log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    break;
+
+                case UART_BUFFER_FULL:
+                    if (logger.current_level >= ERROR) {
+                        const char *msg = "UART0: Buffer Full. Flushing input.";
+                        log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    uart_flush_input(uart_num);
+                    process_buffer_len = 0;
+                    
+                    if (logger.current_level >= DEBUG) {
+                        const char *msg = "UART0: Process buffer reset to 0 after buffer full.";
+                        log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    break;
+
+                case UART_BREAK:
+                    if (logger.current_level >= WARNING) {
+                        const char *msg = "UART0: Break detected.";
+                        log_message(WARNING, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    break;
+
+                case UART_PARITY_ERR:
+                    if (logger.current_level >= WARNING)
+                    {
+                        const char *msg = "UART0: Parity Error.";
+                        log_message(WARNING, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    break;
+
+                case UART_FRAME_ERR:
+                    if (logger.current_level >= WARNING)
+                    {
+                        const char *msg = "UART0: Frame Error.";
+                        log_message(WARNING, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    break;
+
+                default:
+                    if (logger.current_level >= WARNING)
+                    {
+                        char msg_buffer[64];
+                        snprintf(msg_buffer, sizeof(msg_buffer), "UART0: Unhandled UART event type %d.", event.type);
+                        log_message(WARNING, __func__, (const uint8_t *)msg_buffer, strlen(msg_buffer));
+                    }
+                    break;
+                }
+                }
+        }
+    }
+}
+void uart1_in(void *pvParameters) {
+    uart_port_t uart_num = UART_NUM_1;
+    uart_event_t event;
+
+    if (logger.current_level >= INFO) {
+        const char *msg = "UART1: uart1_in task started.";
+        log_message(INFO, __func__, (const uint8_t *)msg, strlen(msg));
+    }
+
+    uint8_t *data_buffer = (uint8_t *) malloc(RX_BUFFER_SIZE);
+    if (data_buffer == NULL) {
+        if (logger.current_level >= ERROR) {
+            const char *msg = "UART1: Failed to allocate data buffer.";
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        vTaskDelete(NULL);
+    }
+
+    uint8_t *process_buffer = (uint8_t *) malloc(MAX_FRAME_SIZE * 2);
+    if (process_buffer == NULL) {
+        if (logger.current_level >= ERROR) {
+            const char *msg = "UART1: Failed to allocate process buffer.";
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        free(data_buffer);
+        vTaskDelete(NULL);
+    }
+    size_t process_buffer_len = 0;
+
+    while (1) {
+        if (xQueueReceive(uart1_rx_events, &event, portMAX_DELAY)) {
+
+            if (logger.current_level >= DEBUG) {
+                char msg[50];
+                snprintf(msg, sizeof(msg), "UART1: Event received of type %d.", event.type);
+                log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+            }
+
+            switch (event.type) {
+                case UART_DATA: {
+                    int len = uart_read_bytes(uart_num, data_buffer, event.size, portMAX_DELAY);
+
+                    if (len > 0) {
+                        if (process_buffer_len + len > MAX_FRAME_SIZE * 2) {
+                            if (logger.current_level >= WARNING) {
+                                const char *msg = "UART1: Process buffer overflow. Discarding data.";
+                                log_message(WARNING, __func__, (const uint8_t *)msg, strlen(msg));
+                            }
+                            continue;
+                        }
+
+                        memcpy(process_buffer + process_buffer_len, data_buffer, len);
+                        process_buffer_len += len;
+
+                        size_t processed = 0;
+
+                        while (1) {
+                            if (process_buffer_len - processed < FRAME_HEADER_SIZE) {
+                                break;
+                            }
+
+                            if (memcmp(&process_buffer[processed], EP0_HEADER, FRAME_HEADER_SIZE) == 0 ||
+                                memcmp(&process_buffer[processed], STANDARD_HEADER, FRAME_HEADER_SIZE) == 0) {
+
+                                if (process_buffer_len - processed < FRAME_HEADER_SIZE + LENGTH_SIZE) {
+                                    break;
+                                }
+
+                                uint16_t frameSize = process_buffer[processed + FRAME_HEADER_SIZE] |
+                                                     (process_buffer[processed + FRAME_HEADER_SIZE + 1] << 8);
+
+                                if (frameSize > MAX_FRAME_SIZE) {
+                                    if (logger.current_level >= ERROR) {
+                                        const char *msg = "UART1: Invalid frame size. Discarding frame.";
+                                        log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                                    }
+                                    processed += FRAME_HEADER_SIZE;
+                                    continue;
+                                }
+
+                                size_t total_frame_size = FRAME_HEADER_SIZE + LENGTH_SIZE + frameSize;
+
+                                if (process_buffer_len - processed < total_frame_size) {
+                                    break;
+                                }
+
+                                uint8_t frame_data[MAX_FRAME_SIZE];
+                                memcpy(frame_data, &process_buffer[processed + FRAME_HEADER_SIZE + LENGTH_SIZE], frameSize);
+
+                                if (memcmp(&process_buffer[processed], EP0_HEADER, FRAME_HEADER_SIZE) == 0) {
+                                    EP0_commands(frame_data, frameSize);
+                                }
+                                else if (memcmp(&process_buffer[processed], STANDARD_HEADER, FRAME_HEADER_SIZE) == 0) {
+                                    Serial1_RX(frame_data, frameSize);
+                                }
+
+                                processed += total_frame_size;
+                            }
+                            else {
+                                processed += FRAME_HEADER_SIZE;
+                            }
+                        }
+
+                        if (processed > 0) {
+                            if (processed < process_buffer_len) {
+                                memmove(process_buffer, process_buffer + processed, process_buffer_len - processed);
+                            }
+                            process_buffer_len -= processed;
+                        }
+                    }
+                    break;
+                }
+
+                case UART_FIFO_OVF:
+                    if (logger.current_level >= ERROR) {
+                        const char *msg = "UART1: FIFO Overflow. Flushing input.";
+                        log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    uart_flush_input(uart_num);
+                    process_buffer_len = 0;
+                    break;
+
+                case UART_BUFFER_FULL:
+                    if (logger.current_level >= ERROR) {
+                        const char *msg = "UART1: Buffer Full. Flushing input.";
+                        log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    uart_flush_input(uart_num);
+                    process_buffer_len = 0;
+                    break;
+
+                case UART_BREAK:
+                    if (logger.current_level >= WARNING) {
+                        const char *msg = "UART1: Break detected.";
+                        log_message(WARNING, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    break;
+
+                case UART_PARITY_ERR:
+                    if (logger.current_level >= WARNING) {
+                        const char *msg = "UART1: Parity Error.";
+                        log_message(WARNING, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    break;
+
+                case UART_FRAME_ERR:
+                    if (logger.current_level >= WARNING) {
+                        const char *msg = "UART1: Frame Error.";
+                        log_message(WARNING, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    break;
+
+                default:
+                    if (logger.current_level >= WARNING) {
+                        char msg[50];
+                        snprintf(msg, sizeof(msg), "UART1: Unhandled UART event type %d.", event.type);
+                        log_message(WARNING, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    break;
+            }
+        }
+    }
+}
+
+
+
+// ========================================
+// UART Sending Tasks
+// ========================================
+
+void uart0_Send(void *pvParameters)
+{
+    uart_fixed_message_t msg;
+
+    while (1)
+    {
+        if (xQueueReceive(uart0_send_queue, &msg, portMAX_DELAY))
+        {
+            size_t frame_length = FRAME_HEADER_SIZE + sizeof(uint16_t) + msg.length;
+
+            if (msg.length == 0) {
+                if (logger.current_level >= WARNING) {
+                    const char *msg = "UART0_Send: Message length is 0. Sending only header and size field.";
+                    log_message(WARNING, __func__, (const uint8_t *)msg, strlen(msg));
+                }
+            }
+
+            uint8_t frame[FRAME_HEADER_SIZE + sizeof(uint16_t) + MAX_FRAME_SIZE];
+
+            if (frame_length > sizeof(frame)) {
+                if (logger.current_level >= ERROR) {
+                    const char *msg = "UART0_Send: Frame size exceeds maximum buffer size. Discarding frame.";
+                    log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                }
+                continue;
+            }
+
+            memcpy(frame, STANDARD_HEADER, FRAME_HEADER_SIZE);
+
+            frame[FRAME_HEADER_SIZE] = (uint8_t)(msg.length & 0xFF);
+            frame[FRAME_HEADER_SIZE + 1] = (uint8_t)((msg.length >> 8) & 0xFF);
+
+            memcpy(&frame[FRAME_HEADER_SIZE + sizeof(uint16_t)], msg.data, msg.length);
+
+            int bytes_written = uart_write_bytes(UART_NUM_0, (const char *)frame, frame_length);
+            if (bytes_written < 0) {
+                if (logger.current_level >= ERROR) {
+                    const char *msg = "UART0_Send: UART write error.";
+                    log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                }
+                continue;
+            } else if ((size_t)bytes_written != frame_length) {
+                if (logger.current_level >= ERROR) {
+                    char msg[100];
+                    snprintf(msg, sizeof(msg), "UART0_Send: Mismatch in bytes written. Expected: %zu, Written: %d", frame_length, bytes_written);
+                    log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                }
+
+                size_t remaining = frame_length - bytes_written;
+                int retry_bytes = uart_write_bytes(UART_NUM_0, (const char *)&frame[bytes_written], remaining);
+                if (retry_bytes < 0 || (size_t)retry_bytes != remaining) {
+                    if (logger.current_level >= ERROR) {
+                        char msg[100];
+                        snprintf(msg, sizeof(msg), "UART0_Send: Failed to resend remaining bytes. Remaining: %zu, Resent: %d", remaining, retry_bytes);
+                        log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                } else {
+                    if (logger.current_level >= DEBUG) {
+                        char msg[100];
+                        snprintf(msg, sizeof(msg), "UART0_Send: Successfully resent remaining %zu bytes.", remaining);
+                        log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                }
+            } else {
+                if (logger.current_level >= DEBUG) {
+                    char msg[100];
+                    snprintf(msg, sizeof(msg), "UART0_Send: Frame of length %zu sent successfully.", frame_length);
+                    log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+                }
+            }
+        }
+    }
+}
+
+void uart1_Send(void *pvParameters)
+{
+    uart_fixed_message_t msg;
+
+    while (1)
+    {
+        if (xQueueReceive(uart1_send_queue, &msg, portMAX_DELAY))
+        {
+            size_t frame_length = FRAME_HEADER_SIZE + sizeof(uint16_t) + msg.length;
+
+            if (msg.length == 0) {
+                if (logger.current_level >= WARNING) {
+                    const char *msg = "UART1_Send: Message length is 0. Sending only header and size field.";
+                    log_message(WARNING, __func__, (const uint8_t *)msg, strlen(msg));
+                }
+            }
+
+            uint8_t frame[FRAME_HEADER_SIZE + sizeof(uint16_t) + MAX_FRAME_SIZE];
+
+            if (frame_length > sizeof(frame)) {
+                if (logger.current_level >= ERROR) {
+                    char msg[100];
+                    snprintf(msg, sizeof(msg), "UART1_Send: Frame size %zu exceeds maximum buffer size %zu. Discarding frame.", frame_length, sizeof(frame));
+                    log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                }
+                continue;
+            }
+
+            if (msg.is_ep0) {
+                memcpy(frame, EP0_HEADER, FRAME_HEADER_SIZE);
+            } else {
+                memcpy(frame, STANDARD_HEADER, FRAME_HEADER_SIZE);
+            }
+
+            frame[FRAME_HEADER_SIZE] = (uint8_t)(msg.length & 0xFF);
+            frame[FRAME_HEADER_SIZE + 1] = (uint8_t)((msg.length >> 8) & 0xFF);
+
+            memcpy(&frame[FRAME_HEADER_SIZE + sizeof(uint16_t)], msg.data, msg.length);
+
+            int bytes_written = uart_write_bytes(UART_NUM_1, (const char *)frame, frame_length);
+            if (bytes_written < 0) {
+                if (logger.current_level >= ERROR) {
+                    const char *msg = "UART1_Send: UART write error.";
+                    log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                }
+                continue;
+            }
+            else if ((size_t)bytes_written != frame_length) {
+                if (logger.current_level >= ERROR) {
+                    char msg[100];
+                    snprintf(msg, sizeof(msg), "UART1_Send: Mismatch in bytes written. Expected: %zu, Written: %d", frame_length, bytes_written);
+                    log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                }
+
+                size_t remaining = frame_length - bytes_written;
+                int retry_bytes = uart_write_bytes(UART_NUM_1, (const char *)&frame[bytes_written], remaining);
+                if (retry_bytes < 0 || (size_t)retry_bytes != remaining) {
+                    if (logger.current_level >= ERROR) {
+                        char msg[100];
+                        snprintf(msg, sizeof(msg), "UART1_Send: Failed to resend remaining bytes. Remaining: %zu, Resent: %d", remaining, retry_bytes);
+                        log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                }
+                else {
+                    if (logger.current_level >= DEBUG) {
+                        char msg[100];
+                        snprintf(msg, sizeof(msg), "UART1_Send: Successfully resent remaining %zu bytes.", remaining);
+                        log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                }
+            }
+            else {
+                if (logger.current_level >= DEBUG) {
+                    char msg[100];
+                    snprintf(msg, sizeof(msg), "UART1_Send: Frame of length %zu sent successfully.", frame_length);
+                    log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+                }
+            }
+        }
+    }
+}
+
+
+
+
+
+// ========================================
+// UART Setup
+// ========================================
+void setupSerial() {
+    ledFlashSemaphore = xSemaphoreCreateBinary();
+    if (ledFlashSemaphore == NULL) {
+        if (logger.current_level >= ERROR) {
+            const char *msg = "Failed to create ledFlashSemaphore";
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+    }
+    xSemaphoreGive(ledFlashSemaphore);
+
+    uart0_send_queue = xQueueCreate(20, sizeof(uart_fixed_message_t));
+    uart1_send_queue = xQueueCreate(20, sizeof(uart_fixed_message_t));
+    if (uart0_send_queue == NULL || uart1_send_queue == NULL) {
+        if (logger.current_level >= ERROR) {
+            const char *msg = "Failed to create UART send queues";
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+    }
+
+    uart0_rx_events = xQueueCreate(20, sizeof(uart_event_t));
+    uart1_rx_events = xQueueCreate(20, sizeof(uart_event_t));
+    if (uart0_rx_events == NULL || uart1_rx_events == NULL) {
+        if (logger.current_level >= ERROR) {
+            const char *msg = "Failed to create UART RX queues";
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+    }
+
+    uart_config_t uart0_config = {
+        .baud_rate = UART_0_SPEED,
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_APB,
+    };
+
+    uart_config_t uart1_config = {
+        .baud_rate = UART_1_SPEED,
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_APB,
+    };
+
+    ESP_ERROR_CHECK(uart_param_config(UART_NUM_0, &uart0_config));
+    ESP_ERROR_CHECK(uart_set_pin(UART_NUM_0, UART_0_TX, UART_0_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, RX_BUFFER_SIZE, 1024, 20, &uart0_rx_events, 0));
+
+    ESP_ERROR_CHECK(uart_param_config(UART_NUM_1, &uart1_config));
+    ESP_ERROR_CHECK(uart_set_pin(UART_NUM_1, UART_1_TX, UART_1_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, RX_BUFFER_SIZE, 1024, 20, &uart1_rx_events, 0));
+
+    xTaskCreate(controlLedTask, "ControlLedTask", 3096, NULL, 1, &LedFlash);
+    xTaskCreate(uart0_in, "uart0_in", 6144, NULL, 4, NULL);
+    xTaskCreate(uart1_in, "uart1_in", 4096, NULL, 5, NULL);
+    xTaskCreate(uart0_Send, "UART0_Send_Task", 4096, NULL, 6, NULL);
+    xTaskCreate(uart1_Send, "UART1_Send_Task", 4096, NULL, 6, NULL);
+
+    setupButtonISR();
+
+    if (logger.current_level >= INFO) {
+        const char *msg = "UARTs and related tasks have been successfully initialized.";
+        log_message(INFO, __func__, (const uint8_t *)msg, strlen(msg));
+    }
+}
+
+
+
+
+
+// ========================================
+// UART_0 Speed Change
+// ========================================
+
+/**
+ * @brief Changes the UART0 baud rate based on provided data.
+ * 
+ * This function updates UART0's baud rate using a 4-byte (32-bit) value provided 
+ * in the data buffer. The new baud rate must be within the range of 115200 to 4000000.
+ * 
+ * @param data Pointer to the data buffer containing the new baud rate.
+ *             - The baud rate should be a 32-bit unsigned integer in little-endian format.
+ * @param size The size of the data buffer. It should be at least 4 bytes 
+ *             to hold the 32-bit baud rate.
+ * 
+ * Usage:
+ * 1. Ensure that `data` points to a 4-byte buffer containing the desired baud rate.
+ * 2. Call `Change_Serial0` with this buffer and a `size` of 4.
+ * 3. The function validates the baud rate, sets it for UART0, and logs a confirmation.
+ * 
+ * Example:
+ * ```c
+ * uint32_t new_baud_rate = 2500000;
+ * Change_Serial0((const uint8_t*)&new_baud_rate, sizeof(new_baud_rate));
+ * ```
+ */
+void Change_Serial0(const uint8_t* data, uint16_t size) {
+    if (size < sizeof(uint32_t)) {
+        if (logger.current_level >= ERROR) {
+            char msg[100];
+            snprintf(msg, sizeof(msg), "Change_Serial0: Insufficient data size. Required: %u, Received: %u", 
+                     (unsigned int)sizeof(uint32_t), (unsigned int)size);
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        return;
+    }
+
+    uint32_t baud_rate;
+    memcpy(&baud_rate, data, sizeof(uint32_t));
+
+    if (baud_rate < 115200 || baud_rate > 4000000) {
+        if (logger.current_level >= ERROR) {
+            char msg[100];
+            snprintf(msg, sizeof(msg), "Change_Serial0: Invalid baud rate: %u. Must be between 115200 and 4000000.", 
+                     (unsigned int)baud_rate);
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        return;
+    }
+
+    esp_err_t err = uart_set_baudrate(UART_NUM_0, baud_rate);
+    if (err != ESP_OK) {
+        if (logger.current_level >= ERROR) {
+            char msg[100];
+            snprintf(msg, sizeof(msg), "Change_Serial0: Failed to set UART0 baud rate to %u. Error: %s", 
+                     (unsigned int)baud_rate, esp_err_to_name(err));
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        return;
+    }
+
+    UART_0_SPEED = baud_rate;
+
+    if (logger.current_level >= INFO) {
+        const char *msg = "Com port change accepted";
+        log_message(INFO, __func__, (const uint8_t *)msg, strlen(msg));
+    }
+
+    if (logger.current_level >= INFO) {
+        char msg[100];
+        snprintf(msg, sizeof(msg), "Change_Serial0: UART0 baud rate successfully changed to %u.", 
+                 (unsigned int)baud_rate);
+        log_message(INFO, __func__, (const uint8_t *)msg, strlen(msg));
+    }
+}
+
+
+
+
+// ========================================
+// UART 0 Sending Functions
+// ========================================
+
+void sendMessage0(const uint8_t *data, uint16_t length) {
+    if (length > MAX_FRAME_SIZE) {
+        if (logger.current_level >= ERROR) {
+            char msg[100];
+            snprintf(msg, sizeof(msg), "sendMessage0: Data length %u exceeds MAX_FRAME_SIZE %d. Message not sent.", length, MAX_FRAME_SIZE);
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        return;
+    }
+
+    uart_fixed_message_t msg;
+    memset(&msg, 0, sizeof(uart_fixed_message_t));
+    memcpy(msg.data, data, length);
+    msg.length = length;
+
+    if (xQueueSend(uart0_send_queue, &msg, portMAX_DELAY) != pdTRUE) {
+        if (logger.current_level >= ERROR) {
+            const char *msg = "sendMessage0: Failed to enqueue message for UART0.";
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+    } else {
+        if (logger.current_level >= DEBUG) {
+            char msg[100];
+            snprintf(msg, sizeof(msg), "sendMessage0: Enqueued message of length %u for UART0.", length);
+            log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+    }
+}
+
+
+
+
+// ========================================
+// UART 1 Sending Functions
+// ========================================
+
+void sendMessage1(const uint8_t *data, uint16_t length) {
+    if (length > MAX_FRAME_SIZE) {
+        if (logger.current_level >= ERROR) {
+            char msg[100];
+            snprintf(msg, sizeof(msg), "sendMessage1: Data length %u exceeds MAX_FRAME_SIZE %d. Message not sent.", length, MAX_FRAME_SIZE);
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        return;
+    }
+
+    uart_fixed_message_t msg;
+    memset(&msg, 0, sizeof(uart_fixed_message_t));
+    memcpy(msg.data, data, length);
+    msg.length = length;
+    msg.is_ep0 = false;
+
+    if (xQueueSend(uart1_send_queue, &msg, portMAX_DELAY) != pdTRUE) {
+        if (logger.current_level >= ERROR) {
+            const char *msg = "sendMessage1: Failed to enqueue message for UART1.";
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+    } else {
+        if (logger.current_level >= DEBUG) {
+            char msg[100];
+            snprintf(msg, sizeof(msg), "sendMessage1: Enqueued standard message of length %u for UART1.", length);
+            log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+    }
+}
+
+void sendMessage1_EP0(const uint8_t *data, uint16_t length) {
+    if (length > MAX_FRAME_SIZE) {
+        if (logger.current_level >= ERROR) {
+            char msg[100];
+            snprintf(msg, sizeof(msg), "sendMessage1_EP0: Data length %u exceeds MAX_FRAME_SIZE %d. Message not sent.", length, MAX_FRAME_SIZE);
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        return;
+    }
+
+    uart_fixed_message_t msg;
+    memset(&msg, 0, sizeof(uart_fixed_message_t));
+    memcpy(msg.data, data, length);
+    msg.length = length;
+    msg.is_ep0 = true;
+
+    if (xQueueSend(uart1_send_queue, &msg, portMAX_DELAY) != pdTRUE) {
+        if (logger.current_level >= ERROR) {
+            const char *msg = "sendMessage1_EP0: Failed to enqueue EP0 message for UART1.";
+            log_message(ERROR, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+    } else {
+        if (logger.current_level >= DEBUG) {
+            char msg[100];
+            snprintf(msg, sizeof(msg), "sendMessage1_EP0: Enqueued EP0 message of length %u for UART1.", length);
+            log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+    }
+}
+
+
+
+// ========================================
+// Flush Queue Functions
+// ========================================
+
+void flushSendQueue_UART0() {
+    uart_fixed_message_t msg;
+    int flushedMessages = 0;
+    while (uxQueueMessagesWaiting(uart0_send_queue) > 0) {
+        if (xQueueReceive(uart0_send_queue, &msg, 0) == pdPASS) {
+            flushedMessages++;
+        }
+    }
+    if (logger.current_level >= INFO) {
+        char msg[100];
+        snprintf(msg, sizeof(msg), "Flushed %d messages from UART0 send queue.", flushedMessages);
+        log_message(INFO, __func__, (const uint8_t *)msg, strlen(msg));
+    }
+}
+
+void flushSendQueue_UART1() {
+    uart_fixed_message_t msg;
+    int flushedMessages = 0;
+    while (uxQueueMessagesWaiting(uart1_send_queue) > 0) {
+        if (xQueueReceive(uart1_send_queue, &msg, 0) == pdPASS) {
+            flushedMessages++;
+        }
+    }
+    if (logger.current_level >= INFO) {
+        char msg[100];
+        snprintf(msg, sizeof(msg), "Flushed %d messages from UART1 send queue.", flushedMessages);
+        log_message(INFO, __func__, (const uint8_t *)msg, strlen(msg));
+    }
+}
+
+void flushSendQueue() {
+    flushSendQueue_UART0();
+    flushSendQueue_UART1();
+}
+
+
+// ========================================
+// LED Control
+// ========================================
+
+/**
+ * @brief Task to control LED flashing.
+ * 
+ * @param pvParameters Not used.
+ */
+void controlLedTask(void *pvParameters) {
+    // Configure GPIO_NUM_9 as output
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << GPIO_NUM_9),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io_conf);
+
+    while (1) {
+        // Wait for notification
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY); 
+        gpio_set_level(GPIO_NUM_9, 1); 
+        vTaskDelay(10 / portTICK_PERIOD_MS); 
+        gpio_set_level(GPIO_NUM_9, 0); 
+        vTaskDelay(30 / portTICK_PERIOD_MS);  
+    }
+}
+
+/**
+ * @brief Triggers LED flash by notifying the LED control task.
+ */
+void triggerLedFlash() {
+    xSemaphoreTake(ledFlashSemaphore, (TickType_t)0);
+    xTaskNotifyGive(LedFlash);
+    xSemaphoreGive(ledFlashSemaphore); 
+}

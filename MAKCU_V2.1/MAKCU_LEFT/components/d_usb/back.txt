@@ -1,0 +1,1044 @@
+#include "d_usb.h"
+
+
+
+USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t in_buffer[MAX_BUFFER_SIZE];
+USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t out_buffer[MAX_BUFFER_SIZE];
+
+extern struct usbd_interface interfaces[MAX_INTERFACES];
+
+
+void initUSB() {
+    uint8_t start = START;
+    uint16_t size = sizeof(start);
+    uint8_t max_packet_len = device_info.device_desc[7];
+
+    if (logger.current_level >= INFO) {
+        const char *initMessage = "USB initialization ready, \n\n";
+        log_message(INFO, __func__, (const uint8_t *)initMessage, strlen(initMessage));
+        //log_mouse_report_data();
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+
+    usbd_initialize(0, max_packet_len, ESP_USBD_BASE, usbd_event_handler);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    sendMessage1(&start, size);
+}
+
+void handle_device_desc(const uint8_t *data, uint16_t length) {
+    if (length > sizeof(device_info.device_desc)) {
+        length = sizeof(device_info.device_desc);
+    }
+
+    memcpy(device_info.device_desc, data, length);
+    device_info.device_desc_length = length;
+
+    if (logger.current_level >= DEBUG) {
+        log_message(DEBUG, __func__, data, length);
+    }
+
+    uint8_t config_desc_command = (uint8_t)CONFIG_DESC;
+    uint16_t size = sizeof(config_desc_command);
+    sendMessage1(&config_desc_command, size);
+}
+
+void handle_config_desc(const uint8_t *data, uint16_t length) {
+    if (length > sizeof(device_info.config_desc)) {
+        length = sizeof(device_info.config_desc);
+    }
+
+    memcpy(device_info.config_desc, data, length);
+    device_info.config_desc_length = length;
+    device_info.max_interfaces = data[4];
+    uint16_t offset = 0;
+    device_info.max_endpoints = 0;
+
+    while (offset < length) {
+        uint8_t bLength = data[offset];
+        if (bLength == 0) {
+            log_message(ERROR, __func__, (const uint8_t*)"Descriptor with zero length encountered.", 41);
+            break;
+        }
+
+        uint8_t descriptor_type = data[offset + 1];
+        if (descriptor_type == ENDPOINT_DESCRIPTOR_TYPE) {
+            if (device_info.max_endpoints < MAX_ENDPOINTS) {
+                uint8_t ep_addr = data[offset + 2];
+                if (ep_addr & 0x80) {
+                    device_info.endpoints[device_info.max_endpoints].in_endpoint = ep_addr;
+                } else {
+                    device_info.endpoints[device_info.max_endpoints].out_endpoint = ep_addr;
+                }
+                // Optionally, copy the entire endpoint descriptor for further processing
+                // memcpy(device_info.endpoints[device_info.max_endpoints].descriptor, data + offset, bLength);
+                device_info.endpoints[device_info.max_endpoints].report_desc_length = 0; // Initialize
+                device_info.max_endpoints++;
+            } else {
+                log_message(WARNING, __func__, (const uint8_t*)"Maximum endpoint count reached during config parsing.", 54);
+            }
+        }
+
+        offset += bLength;
+    }
+
+    if (logger.current_level >= DEBUG) {
+        log_message(DEBUG, __func__, data, length);
+    }
+
+    uint8_t string_0_command = (uint8_t)STRING_0;
+    uint16_t size = sizeof(string_0_command);
+    sendMessage1(&string_0_command, size);
+}
+
+
+void handle_string_0(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[0] = 0; 
+        device_info.descriptors[0][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "String 0 descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[0])) {
+            length = sizeof(device_info.descriptors[0]);
+        }
+
+        memcpy(device_info.descriptors[0], data, length);
+        device_info.descriptor_lengths[0] = length;
+
+        if (length >= 4 && data[1] == 0x03) {
+            uint16_t lang_id = (data[3] << 8) | data[2];
+
+            if (logger.current_level >= DEBUG) {
+                char lang_buffer[32];
+                snprintf(lang_buffer, sizeof(lang_buffer), "Language ID: 0x%04X", lang_id);
+                log_message(DEBUG, __func__, (const uint8_t *)lang_buffer, strlen(lang_buffer));
+            }
+        } else if (logger.current_level >= DEBUG) {
+            const char *debug_msg = "String 0 does not contain a valid Language ID";
+            log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+        }
+    }
+
+    uint8_t string_1_command = (uint8_t)STRING_1;
+    uint16_t size = sizeof(string_1_command);
+    sendMessage1(&string_1_command, size);
+}
+
+
+
+
+
+
+void handle_string_1(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[1] = 0;
+        device_info.descriptors[1][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "String 1 descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[1])) {
+            length = sizeof(device_info.descriptors[1]);
+        }
+        memcpy(device_info.descriptors[1], data, length);
+        device_info.descriptor_lengths[1] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "String 1 contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    uint8_t string_2_command = (uint8_t)STRING_2;
+    uint16_t size = sizeof(string_2_command);
+    sendMessage1(&string_2_command, size);
+}
+
+void handle_string_2(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[2] = 0;
+        device_info.descriptors[2][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "String 2 descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[2])) {
+            length = sizeof(device_info.descriptors[2]);
+        }
+        memcpy(device_info.descriptors[2], data, length);
+        device_info.descriptor_lengths[2] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "String 2 contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    uint8_t string_3_command = (uint8_t)STRING_3;
+    uint16_t size = sizeof(string_3_command);
+    sendMessage1(&string_3_command, size);
+}
+
+void handle_string_3(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[3] = 0;
+        device_info.descriptors[3][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "String 3 descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[3])) {
+            length = sizeof(device_info.descriptors[3]);
+        }
+        memcpy(device_info.descriptors[3], data, length);
+        device_info.descriptor_lengths[3] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "String 3 contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    uint8_t string_custom1_command = (uint8_t)STRING_CUSTOM1;
+    uint16_t size = sizeof(string_custom1_command);
+    sendMessage1(&string_custom1_command, size);
+}
+
+
+void handle_string_custom1(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[4] = 0;
+        device_info.descriptors[4][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "Custom 1 string descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[4])) {
+            length = sizeof(device_info.descriptors[4]);
+        }
+        memcpy(device_info.descriptors[4], data, length);
+        device_info.descriptor_lengths[4] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "Custom 1 string contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    uint8_t string_custom2_command = (uint8_t)STRING_CUSTOM2;
+    uint16_t size = sizeof(string_custom2_command);
+    sendMessage1(&string_custom2_command, size);
+}
+
+void handle_string_custom2(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[5] = 0;
+        device_info.descriptors[5][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "Custom 2 string descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[5])) {
+            length = sizeof(device_info.descriptors[5]);
+        }
+        memcpy(device_info.descriptors[5], data, length);
+        device_info.descriptor_lengths[5] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "Custom 2 string contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    uint8_t string_custom3_command = (uint8_t)STRING_CUSTOM3;
+    uint16_t size = sizeof(string_custom3_command);
+    sendMessage1(&string_custom3_command, size);
+}
+
+void handle_string_custom3(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[6] = 0;
+        device_info.descriptors[6][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "Custom 3 string descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[6])) {
+            length = sizeof(device_info.descriptors[6]);
+        }
+        memcpy(device_info.descriptors[6], data, length);
+        device_info.descriptor_lengths[6] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "Custom 3 string contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    uint8_t string_custom4_command = (uint8_t)STRING_CUSTOM4;
+    uint16_t size = sizeof(string_custom4_command);
+    sendMessage1(&string_custom4_command, size);
+}
+
+
+
+void handle_string_custom4(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[7] = 0;
+        device_info.descriptors[7][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "Custom 4 string descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[7])) {
+            length = sizeof(device_info.descriptors[7]);
+        }
+        memcpy(device_info.descriptors[7], data, length);
+        device_info.descriptor_lengths[7] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "Custom 4 string contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    if (logger.current_level >= INFO) {
+        const char *info_msg = "Custom 4 string descriptor processed, sending next command";
+        log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+    }
+
+    uint8_t string_custom5_command = (uint8_t)STRING_CUSTOM5;
+    uint16_t size = sizeof(string_custom5_command);
+    sendMessage1(&string_custom5_command, size);
+}
+
+
+void handle_string_custom5(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[8] = 0;
+        device_info.descriptors[8][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "Custom 5 string descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[8])) {
+            length = sizeof(device_info.descriptors[8]);
+        }
+        memcpy(device_info.descriptors[8], data, length);
+        device_info.descriptor_lengths[8] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "Custom 5 string contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    uint8_t string_custom6_command = (uint8_t)STRING_CUSTOM6;
+    uint16_t size = sizeof(string_custom6_command);
+    sendMessage1(&string_custom6_command, size);
+}
+
+void handle_string_custom6(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[9] = 0;
+        device_info.descriptors[9][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "Custom 6 string descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[9])) {
+            length = sizeof(device_info.descriptors[9]);
+        }
+        memcpy(device_info.descriptors[9], data, length);
+        device_info.descriptor_lengths[9] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "Custom 6 string contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    uint8_t string_custom7_command = (uint8_t)STRING_CUSTOM7;
+    uint16_t size = sizeof(string_custom7_command);
+    sendMessage1(&string_custom7_command, size);
+}
+
+void handle_string_custom7(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[10] = 0;
+        device_info.descriptors[10][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "Custom 7 string descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[10])) {
+            length = sizeof(device_info.descriptors[10]);
+        }
+        memcpy(device_info.descriptors[10], data, length);
+        device_info.descriptor_lengths[10] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "Custom 7 string contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    uint8_t string_custom8_command = (uint8_t)STRING_CUSTOM8;
+    uint16_t size = sizeof(string_custom8_command);
+    sendMessage1(&string_custom8_command, size);
+}
+
+
+
+
+
+
+
+
+void handle_string_custom8(const uint8_t *data, uint16_t length) {
+    if (length == 0 || (length == 1 && data[0] == 0x00)) {
+        device_info.descriptor_lengths[11] = 0;
+        device_info.descriptors[11][0] = 0x00;
+
+        if (logger.current_level >= INFO) {
+            const char *info_msg = "Custom 8 string descriptor is empty";
+            log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+        }
+    } else {
+        if (length > sizeof(device_info.descriptors[11])) {
+            length = sizeof(device_info.descriptors[11]);
+        }
+        memcpy(device_info.descriptors[11], data, length);
+        device_info.descriptor_lengths[11] = length;
+
+        if (logger.current_level >= DEBUG && length > 2) {
+            const uint16_t *utf16_string = (const uint16_t *)(data + 2);
+            uint16_t utf16_length = (length - 2) / 2;
+
+            char log_buffer[256];
+            memset(log_buffer, 0, sizeof(log_buffer));
+            size_t offset = 0;
+
+            for (uint16_t i = 0; i < utf16_length && offset < sizeof(log_buffer) - 1; i++) {
+                char character = (char)(utf16_string[i] & 0xFF);
+                if (isprint(character)) {
+                    log_buffer[offset++] = character;
+                } else {
+                    log_buffer[offset++] = '.';
+                }
+            }
+
+            if (offset > 0) {
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, offset);
+            } else {
+                const char *debug_msg = "Custom 8 string contains non-printable characters";
+                log_message(DEBUG, __func__, (const uint8_t *)debug_msg, strlen(debug_msg));
+            }
+        }
+    }
+
+    if (logger.current_level >= INFO) {
+        const char *info_msg = "Custom 8 string descriptor handled, consolidating descriptors";
+        log_message(INFO, __func__, (const uint8_t *)info_msg, strlen(info_msg));
+    }
+
+    // Consolidate descriptors
+    consolidate_descriptors();
+}
+
+
+
+void consolidate_descriptors() {
+    device_info.usb_descriptor_length = 0;
+
+    if (logger.current_level >= INFO) {
+        log_message(INFO, __func__, (const uint8_t *)"Starting descriptor consolidation", strlen("Starting descriptor consolidation"));
+    }
+
+    memcpy(device_info.usb_descriptor + device_info.usb_descriptor_length, 
+           device_info.device_desc, device_info.device_desc_length);
+    device_info.usb_descriptor_length += (uint16_t)device_info.device_desc_length;
+
+    memcpy(device_info.usb_descriptor + device_info.usb_descriptor_length, 
+           device_info.config_desc, device_info.config_desc_length);
+    device_info.usb_descriptor_length += (uint16_t)device_info.config_desc_length;
+
+#define APPEND_DESCRIPTOR(descriptor, length, name)                                    \
+    do {                                                                               \
+        if ((length) > 0) {                                                            \
+            memcpy(device_info.usb_descriptor + device_info.usb_descriptor_length,     \
+                   (descriptor), (length));                                            \
+            device_info.usb_descriptor_length += (uint16_t)(length);                   \
+            if (logger.current_level >= DEBUG) {                                       \
+                char log_buffer[128];                                                  \
+                snprintf(log_buffer, sizeof(log_buffer),                               \
+                         "Appended %s (length: %u)", (name), (length));                \
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, strlen(log_buffer)); \
+            }                                                                          \
+        } else {                                                                       \
+            static uint8_t empty_string_desc[EMPTY_STRING_DESC_LENGTH] = EMPTY_STRING_DESC; \
+            memcpy(device_info.usb_descriptor + device_info.usb_descriptor_length,     \
+                   empty_string_desc, sizeof(empty_string_desc));                      \
+            device_info.usb_descriptor_length += sizeof(empty_string_desc);            \
+            if (logger.current_level >= DEBUG) {                                       \
+                char log_buffer[128];                                                  \
+                snprintf(log_buffer, sizeof(log_buffer),                               \
+                         "Appended empty string descriptor for %s", (name));          \
+                log_message(DEBUG, __func__, (const uint8_t *)log_buffer, strlen(log_buffer)); \
+            }                                                                          \
+        }                                                                              \
+    } while (0)
+
+    APPEND_DESCRIPTOR(device_info.descriptors[0], device_info.descriptor_lengths[0], "Language ID String");
+    APPEND_DESCRIPTOR(device_info.descriptors[1], device_info.descriptor_lengths[1], "Manufacturer String");
+    APPEND_DESCRIPTOR(device_info.descriptors[2], device_info.descriptor_lengths[2], "Product String");
+    APPEND_DESCRIPTOR(device_info.descriptors[3], device_info.descriptor_lengths[3], "Serial Number String");
+    APPEND_DESCRIPTOR(device_info.descriptors[4], device_info.descriptor_lengths[4], "Custom 1 String");
+
+#undef APPEND_DESCRIPTOR
+
+    if (logger.current_level >= INFO) {
+        char log_buffer[64];
+        snprintf(log_buffer, sizeof(log_buffer), "Total USB descriptor length: %u", device_info.usb_descriptor_length);
+        log_message(INFO, __func__, (const uint8_t *)log_buffer, strlen(log_buffer));
+    }
+
+    uint8_t hid_command = (uint8_t)REPORT_DESC; 
+    uint16_t size = sizeof(hid_command);
+    sendMessage1(&hid_command, size);
+
+    usbd_desc_register(0, device_info.usb_descriptor);
+
+    if (logger.current_level >= INFO) {
+        log_message(INFO, __func__, (const uint8_t *)"Descriptor consolidation complete", strlen("Descriptor consolidation complete"));
+    }
+}
+
+
+void setup_interfaces(uint8_t endpoint_index, const uint8_t* report_desc, uint16_t report_desc_length) {
+    if (endpoint_index >= MAX_INTERFACES) {
+        if (logger.current_level >= ERROR) {
+            const char* error_msg = "Invalid endpoint index";
+            log_message(ERROR, __func__, (const uint8_t*)error_msg, strlen(error_msg));
+        }
+        return;
+    }
+
+    struct usbd_interface* intf = &interfaces[endpoint_index];
+
+    if (usbd_hid_init_intf(0, intf, report_desc, report_desc_length) == NULL) {
+        if (logger.current_level >= ERROR) {
+            const char* error_msg = "Failed to initialize HID interface";
+            log_message(ERROR, __func__, (const uint8_t*)error_msg, strlen(error_msg));
+        }
+        return;
+    }
+
+    usbd_add_interface(0, intf);
+
+    if (logger.current_level >= INFO) {
+        char log_buffer[128];
+        snprintf(log_buffer, sizeof(log_buffer), "Interface %u setup successfully", endpoint_index);
+        log_message(INFO, __func__, (const uint8_t*)log_buffer, strlen(log_buffer));
+    }
+}
+
+
+void configure_endpoints(DeviceInfo* device_info, uint8_t endpoint_index) {
+    if (device_info == NULL) {
+        if (logger.current_level >= ERROR) {
+            const char* error_msg = "DeviceInfo is NULL";
+            log_message(ERROR, __func__, (const uint8_t*)error_msg, strlen(error_msg));
+        }
+        return;
+    }
+
+    if (endpoint_index >= MAX_ENDPOINTS) {
+        if (logger.current_level >= ERROR) {
+            char log_buffer[64];
+            snprintf(log_buffer, sizeof(log_buffer), "Invalid endpoint index: %u", endpoint_index);
+            log_message(ERROR, __func__, (const uint8_t*)log_buffer, strlen(log_buffer));
+        }
+        return;
+    }
+
+    EndpointDescriptor* endpoint = &device_info->endpoints[endpoint_index];
+
+    // Configure IN endpoint
+    if (endpoint->in_endpoint != INVALID_ENDPOINT) {
+        struct usbd_endpoint hid_in_ep = {.ep_addr = endpoint->in_endpoint, .ep_cb = usb_transfer_complete_callback};
+        usbd_add_endpoint(0, &hid_in_ep);
+
+        if (logger.current_level >= INFO) {
+            char log_buffer[128];
+            snprintf(log_buffer, sizeof(log_buffer), "Configured IN endpoint: 0x%02X for endpoint index: %u", 
+                     endpoint->in_endpoint, endpoint_index);
+            log_message(INFO, __func__, (const uint8_t*)log_buffer, strlen(log_buffer));
+        }
+    }
+
+    // Configure OUT endpoint
+    if (endpoint->out_endpoint != INVALID_ENDPOINT) {
+        struct usbd_endpoint hid_out_ep = {.ep_addr = endpoint->out_endpoint, .ep_cb = generic_out_callback};
+        usbd_add_endpoint(0, &hid_out_ep);
+
+        if (logger.current_level >= INFO) {
+            char log_buffer[128];
+            snprintf(log_buffer, sizeof(log_buffer), "Configured OUT endpoint: 0x%02X for endpoint index: %u", 
+                     endpoint->out_endpoint, endpoint_index);
+            log_message(INFO, __func__, (const uint8_t*)log_buffer, strlen(log_buffer));
+        }
+    }
+}
+
+
+
+void process_all_endpoints(DeviceInfo* device_info, const uint8_t* data, uint16_t length) {
+    if (device_info == NULL || data == NULL) {
+        const char* error_msg = "Invalid DeviceInfo or data pointer";
+        if (logger.current_level >= ERROR) {
+            log_message(ERROR, __func__, (const uint8_t*)error_msg, strlen(error_msg));
+        }
+        return;
+    }
+
+    uint16_t offset = 0;
+    uint16_t total_endpoints = 0;
+
+    // Determine total number of endpoints
+    while (offset + 2 <= length) {
+        total_endpoints++;
+        offset += 2;
+    }
+
+    if (total_endpoints == 0) {
+        const char* info_msg = "No endpoints to process";
+        if (logger.current_level >= INFO) {
+            log_message(INFO, __func__, (const uint8_t*)info_msg, strlen(info_msg));
+        }
+        return;
+    }
+
+    // Set max_endpoints
+    device_info->max_endpoints = total_endpoints;
+
+    // Reset offset
+    offset = 0;
+
+    for (uint16_t ep = 0; ep < total_endpoints; ep++) {
+        if (offset + 2 > length) {
+            const char* error_msg = "Incomplete endpoint descriptor";
+            if (logger.current_level >= ERROR) {
+                log_message(ERROR, __func__, (const uint8_t*)error_msg, strlen(error_msg));
+            }
+            break;
+        }
+
+        const uint8_t* endpoint_data = data + offset;
+        uint16_t remaining_length = length - offset;
+
+        // Process the endpoint
+        if (handle_report_desc(device_info, endpoint_data, remaining_length)) {
+            // Increment endpoint count only after successful processing
+            device_info->endpoint_count++;
+        } else {
+            const char* warn_msg = "Failed to process endpoint descriptor";
+            if (logger.current_level >= WARNING) {
+                log_message(WARNING, __func__, (const uint8_t*)warn_msg, strlen(warn_msg));
+            }
+        }
+
+        offset += 2; // Move to the next endpoint descriptor
+    }
+
+    // Check if all endpoints are configured
+    if (device_info->endpoint_count == device_info->max_endpoints) {
+        const char* info_msg = "All endpoints configured, initializing USB";
+        if (logger.current_level >= INFO) {
+            log_message(INFO, __func__, (const uint8_t*)info_msg, strlen(info_msg));
+        }
+
+        initUSB();
+    } else {
+        char log_buffer[128];
+        snprintf(log_buffer, sizeof(log_buffer),
+                 "Endpoint count mismatch: %d/%d", 
+                 device_info->endpoint_count, device_info->max_endpoints);
+        log_message(WARNING, __func__, (const uint8_t*)log_buffer, strlen(log_buffer));
+    }
+}
+
+
+
+
+
+
+
+bool handle_report_desc(DeviceInfo* device_info, const uint8_t* data, uint16_t length) {
+    if (device_info == NULL) {
+        const char* error_msg = "DeviceInfo is NULL";
+        if (logger.current_level >= ERROR) {
+            log_message(ERROR, __func__, (const uint8_t*)error_msg, strlen(error_msg));
+        }
+        return false;
+    }
+
+    if (device_info->endpoint_count >= device_info->max_endpoints) {
+        const char* warn_msg = "Maximum endpoint count reached";
+        if (logger.current_level >= WARNING) {
+            log_message(WARNING, __func__, (const uint8_t*)warn_msg, strlen(warn_msg));
+        }
+        return false;
+    }
+
+    uint8_t endpoint_index = device_info->endpoint_count;
+    EndpointDescriptor* endpoint = &device_info->endpoints[endpoint_index];
+
+    // Set endpoints
+    endpoint->in_endpoint = (data[0] == 0xFF) ? INVALID_ENDPOINT : data[0];
+    endpoint->out_endpoint = (data[1] == 0xFF) ? INVALID_ENDPOINT : data[1];
+
+    // Log detected endpoints
+    if (logger.current_level >= DEBUG) {
+        char log_buffer[128];
+        snprintf(log_buffer, sizeof(log_buffer), "Endpoints detected - IN: 0x%02X, OUT: 0x%02X",
+                 endpoint->in_endpoint, endpoint->out_endpoint);
+        log_message(DEBUG, __func__, (const uint8_t*)log_buffer, strlen(log_buffer));
+    }
+
+    // Check if endpoints are valid
+    if (endpoint->in_endpoint == INVALID_ENDPOINT && endpoint->out_endpoint == INVALID_ENDPOINT) {
+        const char* info_msg = "No valid endpoints found";
+        if (logger.current_level >= INFO) {
+            log_message(INFO, __func__, (const uint8_t*)info_msg, strlen(info_msg));
+        }
+        return false;
+    }
+
+    // Set buffer sizes
+    endpoint->in_buffer_size = (endpoint->in_endpoint != INVALID_ENDPOINT) ? MAX_BUFFER_SIZE : 0;
+    endpoint->out_buffer_size = (endpoint->out_endpoint != INVALID_ENDPOINT) ? MAX_BUFFER_SIZE : 0;
+
+    // Copy report descriptor
+    uint16_t report_desc_length = (length > 2) ? length - 2 : 0;
+    report_desc_length = (report_desc_length > sizeof(endpoint->report_desc)) ? sizeof(endpoint->report_desc) : report_desc_length;
+    memcpy(endpoint->report_desc, data + 2, report_desc_length);
+    endpoint->report_desc_length = report_desc_length;
+
+    // Log report descriptor
+    if (logger.current_level >= DEBUG) {
+        log_message(DEBUG, __func__, endpoint->report_desc, endpoint->report_desc_length);
+    }
+
+    // Detect if the device is a mouse
+    bool is_mouse_device = false;
+    for (uint16_t i = 0; i < endpoint->report_desc_length - 3; i++) {
+        if (endpoint->report_desc[i] == 0x05 && endpoint->report_desc[i + 1] == 0x01 &&
+            endpoint->report_desc[i + 2] == 0x09 && endpoint->report_desc[i + 3] == 0x02) {
+            is_mouse_device = true;
+            break;
+        }
+    }
+
+    endpoint->is_mouse = is_mouse_device;
+
+    // Log device type
+    if (logger.current_level >= INFO) {
+        const char* device_type_msg = is_mouse_device ? "Mouse device detected" : "Non-mouse device detected";
+        log_message(INFO, __func__, (const uint8_t*)device_type_msg, strlen(device_type_msg));
+    }
+
+    // Parse HID report if the device is a mouse
+    if (is_mouse_device) {
+        if (!parse_hid_report(endpoint, endpoint->report_desc, endpoint->report_desc_length)) {
+            const char* error_msg = "Failed to parse HID report for mouse device";
+            if (logger.current_level >= ERROR) {
+                log_message(ERROR, __func__, (const uint8_t*)error_msg, strlen(error_msg));
+            }
+        }
+    } else {
+        endpoint->mouse_report_data = NULL;
+    }
+
+    // Configure the interface and endpoints
+    setup_interfaces(endpoint_index, endpoint->report_desc, endpoint->report_desc_length);
+    configure_endpoints(device_info, endpoint_index);
+
+    // Increment endpoint_count after successful processing
+    device_info->endpoint_count++;
+
+    return true;
+}
+
+
+
+
+
+
+void generic_out_callback(uint8_t busid, uint8_t ep, uint32_t nbytes) {
+    if (nbytes < 3) return;
+    const uint8_t header_size = 3;
+    uint8_t send_frame[256];
+    send_frame[0] = (uint8_t)OUT;
+    send_frame[1] = busid;
+    send_frame[2] = ep;
+    usbd_ep_start_read(busid, ep, out_buffer, nbytes);
+    memcpy(&send_frame[header_size], out_buffer, nbytes);
+    uint16_t size = header_size + nbytes;
+    sendMessage1(send_frame, size);
+    sendMessage0(send_frame, size);
+}
+
+
+
+void usbd_event_handler(uint8_t busid, uint8_t event) {
+    switch (event) {
+        case USBD_EVENT_RESET:
+    //        printf("USB event: RESET on bus %d\n", busid);
+            break;
+        case USBD_EVENT_CONNECTED:
+    //        printf("USB event: CONNECTED on bus %d\n", busid);
+            break;
+        case USBD_EVENT_DISCONNECTED:
+    //        printf("USB event: DISCONNECTED on bus %d\n", busid);
+            break;
+        case USBD_EVENT_RESUME:
+    //        printf("USB event: RESUME on bus %d\n", busid);
+            break;
+        case USBD_EVENT_SUSPEND:
+    //        printf("USB event: SUSPEND on bus %d\n", busid);
+            break;
+        case USBD_EVENT_CONFIGURED:
+     //       printf("USB event: CONFIGURED on bus %d\n", busid);
+            break;
+        case USBD_EVENT_INIT:
+      //      printf("USB event: INIT on bus %d\n", busid);
+            break;
+        default:
+    //        printf("USB event: UNKNOWN (event ID: %d) on bus %d\n", event, busid);
+            break;
+    }
+}
