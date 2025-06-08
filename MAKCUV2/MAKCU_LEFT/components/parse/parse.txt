@@ -1,0 +1,1024 @@
+#include "parse.h"
+
+DeviceInfo device_info = {0};
+MouseReportData *MouseReportData_ptr = NULL;
+uint8_t shared_button_index = 0;
+esp_timer_handle_t button_timer_handle = NULL;
+
+
+bool add_usage(PendingUsages *pending, uint16_t usage) {
+    if (pending->usage_count >= pending->max_usages) {
+        log_message(ERROR, __func__, (const uint8_t *)"Exceeded maximum number of usages", 38);
+        return false;
+    }
+
+    pending->usages[pending->usage_count++] = usage;
+
+    log_message(DEBUG, __func__, 
+                (const uint8_t *)"Added usage to PendingUsages", strlen("Added usage to PendingUsages"));
+
+    return true;
+}
+
+bool add_usage_range(PendingUsages *pending, uint16_t usage_min, uint16_t usage_max) {
+    if (usage_max < usage_min) {
+        log_message(ERROR, __func__, (const uint8_t *)"Invalid Usage Range: min > max", 35);
+        return false;
+    }
+
+    char log_buffer[128];  // Renamed variable to avoid conflict
+    snprintf(log_buffer, sizeof(log_buffer),
+             "Adding usage range: 0x%04X to 0x%04X (Total: %d)",
+             usage_min, usage_max, usage_max - usage_min + 1);
+    log_message(DEBUG, __func__, (const uint8_t *)log_buffer, strlen(log_buffer));
+
+    for (uint16_t u = usage_min; u <= usage_max; u++) {
+        if (!add_usage(pending, u)) {
+            char error_message[80];
+            snprintf(error_message, sizeof(error_message), 
+                     "Failed to add usage 0x%04X to PendingUsages", u);
+            log_message(ERROR, __func__, (const uint8_t *)error_message, strlen(error_message));
+            return false;
+        }
+    }
+
+    snprintf(log_buffer, sizeof(log_buffer), 
+             "Successfully added usage range 0x%04X to 0x%04X to PendingUsages", usage_min, usage_max);
+    log_message(DEBUG, __func__, (const uint8_t *)log_buffer, strlen(log_buffer));
+
+    return true;
+}
+
+
+
+uint32_t extract_bits(const uint8_t *data, int bit_offset, int bit_size, uint16_t report_size) {
+    if (bit_size <= 0 || bit_size > 32) {
+        log_message(ERROR, __func__, (const uint8_t *)"Invalid bit size for extraction", 32);
+        return 0;
+    }
+
+    int byte_offset = bit_offset / 8;
+    int start_bit = bit_offset % 8;
+    uint32_t value = 0;
+
+    for (int i = 0; i < bit_size; i++) {
+        if (byte_offset >= report_size) {
+            log_message(ERROR, __func__, (const uint8_t *)"Extraction exceeds bounds", 27);
+            return 0;
+        }
+
+        value |= (((data[byte_offset] >> start_bit) & 0x01) << i);
+
+        if (++start_bit == 8) {
+            start_bit = 0;
+            byte_offset++;
+        }
+    }
+
+    return value;
+}
+
+int32_t extract_bits_signed(const uint8_t *data, int bit_offset, int bit_size, uint16_t report_size, const EndpointDescriptor *endpoint) {
+    if (endpoint->has_report_id) {
+        bit_offset += 8;
+    }
+
+    uint32_t unsigned_value = extract_bits(data, bit_offset, bit_size, report_size);
+    if (bit_size == 32) {
+        return (int32_t)unsigned_value;
+    }
+
+    if (unsigned_value & (1U << (bit_size - 1))) {
+        unsigned_value |= (~0U << bit_size);
+    }
+
+    return (int32_t)unsigned_value;
+}
+
+
+void set_bits_in_buffer(uint8_t *buffer, uint16_t bit_offset, uint8_t bit_size, uint32_t value, uint16_t buffer_bit_size) {
+    if ((bit_offset + bit_size) > buffer_bit_size) {
+        log_message(ERROR, __func__, (const uint8_t *)"Attempting to set bits outside buffer bounds.", 50);
+        return;
+    }
+
+    for (uint8_t i = 0; i < bit_size; i++) {
+        uint16_t current_bit = bit_offset + i;
+        uint8_t byte_index = current_bit / 8;
+        uint8_t current_bit_offset = current_bit % 8;
+
+        if (value & (1U << i)) {
+            buffer[byte_index] |= (1U << current_bit_offset);
+        } else {
+            buffer[byte_index] &= ~(1U << current_bit_offset);
+        }
+
+        if (logger.current_level >= DEBUG) {
+            char debug_message[100];
+            snprintf(debug_message, sizeof(debug_message),
+                     "Set bit at byte %d, bit %d to %lu",
+                     byte_index, current_bit_offset, (value >> i) & 0x01);
+            log_message(DEBUG, __func__, (const uint8_t *)debug_message, strlen(debug_message));
+        }
+    }
+}
+
+
+bool initialize_pending_usages(PendingUsages * pending, uint8_t max_usages) {
+  pending -> usages = calloc(max_usages, sizeof(uint16_t));
+  if (!pending -> usages) return false;
+  pending -> usage_count = 0;
+  pending -> usage_min = 0;
+  pending -> max_usages = max_usages;
+  pending -> usage_page = 0;
+  return true;
+}
+
+void free_pending_usages(PendingUsages * pending) {
+  free(pending -> usages);
+  pending -> usages = NULL;
+  pending -> usage_count = 0;
+  pending -> usage_min = 0;
+  pending -> max_usages = 0;
+}
+
+const char *get_input_flags(uint8_t flags) {
+    static char buffer[256];
+    snprintf(buffer, sizeof(buffer),
+             "%s, %s, %s, %s, %s, %s, %s, %s",
+             (flags & 0x01) ? "Const" : "Data",
+             (flags & 0x02) ? "Var" : "Arr",
+             (flags & 0x04) ? "Rel" : "Abs",
+             (flags & 0x08) ? "Wrap" : "No Wrap",
+             (flags & 0x10) ? "Nonlinear" : "Linear",
+             (flags & 0x20) ? "No Preferred State" : "Preferred State",
+             (flags & 0x40) ? "Null State" : "No Null Position",
+             (flags & 0x80) ? "Buffered Bytes" : "No Buffered Bytes");
+    return buffer;
+}
+
+
+void log_input_flags(uint8_t flags) {
+    const char *flags_str = get_input_flags(flags);
+
+    if (logger.current_level >= DEBUG) {
+        char debug_message[300];
+        snprintf(debug_message, sizeof(debug_message), "Input Flags: %s", flags_str);
+        log_message(DEBUG, __func__, (const uint8_t *)debug_message, strlen(debug_message));
+    }
+}
+
+
+bool read_descriptor_data(const uint8_t * report_desc, uint16_t length, uint16_t * index, uint8_t size, int32_t * data) {
+  if (size == 1 && ( * index + 1) < length) {
+    * index += 1;
+    * data = (int8_t) report_desc[ * index];
+  } else if (size == 2 && ( * index + 2) < length) {
+    * index += 1;
+    uint8_t low = report_desc[ * index];
+    * index += 1;
+    uint8_t high = report_desc[ * index];
+    * data = (int16_t)(low | (high << 8));
+  } else if (size == 3 && ( * index + 3) < length) {
+    * index += 1;
+    uint8_t b0 = report_desc[ * index];
+    * index += 1;
+    uint8_t b1 = report_desc[ * index];
+    * index += 1;
+    uint8_t b2 = report_desc[ * index];
+    * index += 1;
+    uint8_t b3 = report_desc[ * index];
+    * data = (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+  } else if (size == 0) {
+    * data = 0;
+    } else {
+        char warning_message[100];
+        snprintf(warning_message, sizeof(warning_message), 
+                 "Malformed descriptor at index %d.", *index);
+        log_message(WARNING, __func__, (const uint8_t *)warning_message, strlen(warning_message));
+        return false;
+    }
+    return true;
+}
+
+bool parse_hid_report(EndpointDescriptor *endpoint,
+                      const uint8_t *report_desc, uint16_t length) {
+    if (!endpoint || !report_desc || length == 0) {
+        log_message(ERROR, __func__, (const uint8_t *)"Invalid arguments to parse_hid_report.", 41);
+        return false;
+    }
+
+    // Log parsing start
+    char info_message[128];
+    snprintf(info_message, sizeof(info_message),
+             "Parsing HID report descriptor for Endpoint IN: 0x%02X, OUT: 0x%02X.",
+             endpoint->in_endpoint, endpoint->out_endpoint);
+    log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+
+    // Initialize endpoint and allocate MouseReportData
+    endpoint->is_mouse = false;
+    endpoint->mouse_report_id = DEFAULT_REPORT_ID;
+    MouseReportData *mouse_report_data = (MouseReportData *)calloc(1, sizeof(MouseReportData));
+    if (!mouse_report_data) {
+        log_message(ERROR, __func__, (const uint8_t *)"Failed to allocate MouseReportData.", 39);
+        return false;
+    }
+
+    // Initialize parsing context
+    ParsingContext context_stack[MAX_COLLECTION_DEPTH] = {0};
+    ParsingContext *current_context = &context_stack[0];
+    current_context->report_id = DEFAULT_REPORT_ID;
+    int context_stack_index = 0;
+
+    uint16_t current_bit_offset = 0;
+    PendingUsages pending_usages = {0};
+    if (!initialize_pending_usages(&pending_usages, MAX_USAGES)) {
+        log_message(ERROR, __func__, (const uint8_t *)"Failed to initialize PendingUsages.", 44);
+        free(mouse_report_data);
+        return false;
+    }
+
+    // Parse the report descriptor
+    bool mouse_report_found = false;
+    for (uint16_t i = 0; i < length; i++) {
+        uint8_t prefix = report_desc[i];
+        ItemType item_type = (ItemType)((prefix >> 2) & 0x03);
+        uint8_t tag_value = (prefix >> 4) & 0x0F;
+        uint8_t size = prefix & 0x03;
+
+        int32_t data = 0;
+        if (!read_descriptor_data(report_desc, length, &i, size, &data)) {
+            log_message(ERROR, __func__, (const uint8_t *)"Failed to read descriptor data.", 33);
+            break;
+        }
+
+        switch (item_type) {
+        case ITEM_TYPE_MAIN:
+            if (!process_main_item(endpoint, mouse_report_data, &pending_usages, 
+                                   (MainItemTag)tag_value, data, context_stack, 
+                                   &context_stack_index, &current_bit_offset, current_context)) {
+                snprintf(info_message, sizeof(info_message), 
+                         "Failed to process MAIN item at index %d.", i);
+                log_message(ERROR, __func__, (const uint8_t *)info_message, strlen(info_message));
+            }
+            current_context = &context_stack[context_stack_index];
+            if (context_stack_index == 0 && endpoint->is_mouse) {
+                mouse_report_found = true;
+                log_message(DEBUG, __func__, 
+                            (const uint8_t *)"Mouse detected during descriptor parsing.", 44);
+            }
+            break;
+
+        case ITEM_TYPE_GLOBAL:
+            process_global_item(current_context, (GlobalItemTag)tag_value, data);
+            break;
+
+        case ITEM_TYPE_LOCAL:
+            process_local_item(&pending_usages, current_context, (LocalItemTag)tag_value, data);
+            break;
+
+        default:
+            log_message(WARNING, __func__, 
+                        (const uint8_t *)"Unknown item type encountered.", 32);
+            break;
+        }
+    }
+
+    // Check if mouse report was found
+    if (!mouse_report_found) {
+        log_message(ERROR, __func__, 
+                    (const uint8_t *)"Mouse Report Descriptor not found.", 39);
+        free(mouse_report_data);
+        free_pending_usages(&pending_usages);
+        return false;
+    }
+
+    // Assign mouse_report_data to endpoint
+    endpoint->mouse_report_data = mouse_report_data;
+    mouse_report_data->in_endpoint_ptr = &endpoint->in_endpoint;
+    mouse_report_data->out_endpoint_ptr = &endpoint->out_endpoint;
+
+    // Log endpoint pointer assignments
+    if (mouse_report_data->in_endpoint_ptr && mouse_report_data->out_endpoint_ptr) {
+        char endpoint_debug[128];
+        snprintf(endpoint_debug, sizeof(endpoint_debug),
+                 "Assigned IN Endpoint Pointer: %p -> Value: 0x%02X, OUT Endpoint Pointer: %p -> Value: 0x%02X.",
+                 (void *)mouse_report_data->in_endpoint_ptr, endpoint->in_endpoint,
+                 (void *)mouse_report_data->out_endpoint_ptr, endpoint->out_endpoint);
+        log_message(DEBUG, __func__, (const uint8_t *)endpoint_debug, strlen(endpoint_debug));
+    } else {
+        log_message(ERROR, __func__, 
+                    (const uint8_t *)"Endpoint pointers assignment failed.", 38);
+    }
+
+    // If this endpoint is for a mouse, assign to shared pointer
+    if (endpoint->is_mouse) {
+        MouseReportData_ptr = mouse_report_data;
+        log_message(DEBUG, __func__, 
+                    (const uint8_t *)"Assigned mouse report data to shared pointer.", 52);
+    }
+
+    // Calculate total bits and validate mouse report size
+    uint16_t total_bits = mouse_report_data->x_size + mouse_report_data->y_size +
+                          mouse_report_data->wheel_size + mouse_report_data->pan_size +
+                          mouse_report_data->tilt_size;
+
+    for (int i = 0; i <= BUTTON_MAX; i++) {
+        total_bits += mouse_report_data->button_sizes[i];
+    }
+    mouse_report_data->mouse_report_size = (total_bits + 7) / 8;
+
+    if (mouse_report_data->mouse_report_size == 0) {
+        log_message(WARNING, __func__, 
+                    (const uint8_t *)"Calculated mouse report size is 0. Check descriptor parsing.", 61);
+    } else {
+        char size_log[64];
+        snprintf(size_log, sizeof(size_log), 
+                 "Final mouse report size: %d bytes (%d bits).", 
+                 mouse_report_data->mouse_report_size, total_bits);
+        log_message(INFO, __func__, (const uint8_t *)size_log, strlen(size_log));
+    }
+
+    // Log success and finalize resources
+    free_pending_usages(&pending_usages);
+    log_message(INFO, __func__, 
+                (const uint8_t *)"HID report descriptor parsed successfully.", 45);
+    return true;
+}
+
+
+
+
+
+
+// Push a new context onto the stack
+bool push_context(ParsingContext *stack, int *index, int max_depth, const ParsingContext *current_context) {
+    if (*index >= max_depth - 1) {
+        log_message(ERROR, __func__, (const uint8_t *)"Context stack overflow", 25);
+        return false;
+    }
+
+    (*index)++;
+    stack[*index] = *current_context; // Copy current context to the stack
+    return true;
+}
+
+// Pop the current context from the stack
+bool pop_context(ParsingContext *stack, int *index) {
+    if (*index <= 0) {
+        log_message(WARNING, __func__, (const uint8_t *)"Context stack underflow", 25);
+        return false;
+    }
+
+    (*index)--; // Decrement the stack index
+    return true;
+}
+
+
+void handle_input_item(EndpointDescriptor *endpoint, MouseReportData *mouse_report_data, PendingUsages *pending_usages,
+                       uint8_t input_flags, ParsingContext *current_context, uint16_t *current_bit_offset) {
+    if (current_context->in_mouse_collection) {
+        if (logger.current_level >= DEBUG) {
+            log_message(DEBUG, __func__, 
+                        (const uint8_t *)"Found Main Item: Input within Mouse Collection.", 49);
+
+            char log_message_buffer[128];
+            snprintf(log_message_buffer, sizeof(log_message_buffer),
+                     "Current Report Size: %d, Report Count: %d before processing input",
+                     current_context->report_size, current_context->report_count);
+            log_message(DEBUG, __func__, (const uint8_t *)log_message_buffer, strlen(log_message_buffer));
+        }
+
+        if (current_context->report_size > 0 && current_context->report_count > 0) {
+            handle_input_usage(endpoint, mouse_report_data, pending_usages, input_flags, current_context,
+                               current_bit_offset, current_context->report_size, current_context->report_count);
+        } else if (logger.current_level >= DEBUG) {
+            log_message(DEBUG, __func__, 
+                        (const uint8_t *)"Skipping Input with zero report size or count within Mouse Collection.", 76);
+        }
+    } else {
+        if (logger.current_level >= DEBUG) {
+            log_message(DEBUG, __func__, 
+                        (const uint8_t *)"Found Main Item: Input outside Mouse Collection. Skipping.", 64);
+        }
+
+        if (current_context->report_size > 0 && current_context->report_count > 0) {
+            uint16_t total_bits = current_context->report_size * current_context->report_count;
+            *current_bit_offset += total_bits;
+
+            if (logger.current_level >= DEBUG) {
+                char log_message_buffer[128];
+                snprintf(log_message_buffer, sizeof(log_message_buffer),
+                         "Skipping Input Item, updating current_bit_offset by %d bits.", total_bits);
+                log_message(DEBUG, __func__, (const uint8_t *)log_message_buffer, strlen(log_message_buffer));
+            }
+        } else if (logger.current_level >= DEBUG) {
+            log_message(DEBUG, __func__, 
+                        (const uint8_t *)"Skipping Input Item due to invalid report size or count.", 64);
+        }
+    }
+}
+
+
+bool process_main_item(EndpointDescriptor *endpoint, MouseReportData *mouse_report_data, PendingUsages *pending_usages,
+                       MainItemTag tag, int32_t data, ParsingContext *context_stack, int *context_stack_index,
+                       uint16_t *current_bit_offset, ParsingContext *current_context) {
+    switch (tag) {
+        case MAIN_ITEM_COLLECTION:
+    if (!push_context(context_stack, context_stack_index, MAX_COLLECTION_DEPTH, current_context)) {
+        return false;
+    }
+
+    ParsingContext *new_context = &context_stack[*context_stack_index];
+    new_context->collection_depth++;
+
+    if (pending_usages->usage_count > 0) {
+        new_context->usage = pending_usages->usages[--pending_usages->usage_count];
+    } else {
+        new_context->usage = 0;
+    }
+
+    // Check if the collection belongs to a mouse
+    if (new_context->usage_page == USAGE_PAGE_GENERIC_DESKTOP && new_context->usage == USAGE_MOUSE) {
+        endpoint->is_mouse = true;
+        new_context->in_mouse_collection = true;
+
+        if (new_context->report_id != DEFAULT_REPORT_ID) {
+            endpoint->mouse_report_id = new_context->report_id;
+            endpoint->has_report_id = true;
+            log_message(INFO, __func__, 
+                        (const uint8_t *)"Entered Mouse Collection with Report ID", 39);
+        } else {
+            endpoint->mouse_report_id = DEFAULT_REPORT_ID;
+            endpoint->has_report_id = false;
+            log_message(INFO, __func__, 
+                        (const uint8_t *)"Entered Mouse Collection without Report ID", 44);
+        }
+    }
+    break;
+
+
+        case MAIN_ITEM_END_COLLECTION:
+            // Pop the current context from the stack
+            if (!pop_context(context_stack, context_stack_index)) {
+                if (logger.current_level >= WARNING) {
+                    log_message(WARNING, __func__, 
+                                (const uint8_t *)"Unbalanced End Collection.", 26);
+                }
+                return false;
+            }
+
+            ParsingContext *exiting_context = &context_stack[*context_stack_index + 1];
+            if (logger.current_level >= DEBUG) {
+                char log_message_buffer[128];
+                if (exiting_context->in_mouse_collection) {
+                    snprintf(log_message_buffer, sizeof(log_message_buffer), "Exiting Mouse Collection");
+                } else {
+                    snprintf(log_message_buffer, sizeof(log_message_buffer),
+                             "Exiting Collection (Usage Page: 0x%04X, Usage: 0x%04X)",
+                             exiting_context->usage_page, exiting_context->usage);
+                }
+                log_message(DEBUG, __func__, (const uint8_t *)log_message_buffer, strlen(log_message_buffer));
+            }
+            break;
+
+        case MAIN_ITEM_INPUT:
+            handle_input_item(endpoint, mouse_report_data, pending_usages, data, current_context, current_bit_offset);
+            break;
+
+        case MAIN_ITEM_OUTPUT:
+            process_output_item(current_bit_offset, current_context->report_size, current_context->report_count);
+            break;
+
+        case MAIN_ITEM_FEATURE:
+            process_feature_item(current_bit_offset, current_context->report_size, current_context->report_count);
+            break;
+
+        default:
+            if (logger.current_level >= DEBUG) {
+                char log_message_buffer[128];
+                snprintf(log_message_buffer, sizeof(log_message_buffer), 
+                         "Skipping Main Item tag: 0x%X", tag);
+                log_message(DEBUG, __func__, (const uint8_t *)log_message_buffer, strlen(log_message_buffer));
+
+                if (current_context->report_size > 0 && current_context->report_count > 0) {
+                    uint16_t total_bits = current_context->report_size * current_context->report_count;
+                    *current_bit_offset += total_bits;
+                    snprintf(log_message_buffer, sizeof(log_message_buffer), 
+                             "Updating current_bit_offset by %d bits.", total_bits);
+                    log_message(DEBUG, __func__, (const uint8_t *)log_message_buffer, strlen(log_message_buffer));
+                } else {
+                    log_message(DEBUG, __func__, 
+                                (const uint8_t *)"No report size or count, current_bit_offset not updated.", 48);
+                }
+            }
+            break;
+    }
+
+    return true;
+}
+
+
+static void log_global_item(GlobalItemTag tag, const char *message, int32_t data) {
+    if (logger.current_level >= DEBUG) {
+        char log_message_buffer[100];
+        snprintf(log_message_buffer, sizeof(log_message_buffer), "%s: Tag: 0x%02X, Data: %" PRId32, message, tag, data);
+        log_message(DEBUG, __func__, (const uint8_t *)log_message_buffer, strlen(log_message_buffer));
+    }
+}
+
+bool process_global_item(ParsingContext *current_context, GlobalItemTag tag, int32_t data) {
+    switch (tag) {
+    case GLOBAL_ITEM_REPORT_ID:
+        current_context->report_id = (uint8_t)data;
+        log_global_item(tag, "Found Report ID", data);
+        break;
+
+    case GLOBAL_ITEM_USAGE_PAGE:
+        current_context->usage_page = (uint16_t)data;
+        log_global_item(tag, "Found Usage Page", data);
+        break;
+
+    case GLOBAL_ITEM_REPORT_SIZE:
+        current_context->report_size = (uint8_t)data;
+        log_global_item(tag, "Found Report Size", data);
+        break;
+
+    case GLOBAL_ITEM_REPORT_COUNT:
+        current_context->report_count = (uint8_t)data;
+        log_global_item(tag, "Found Report Count", data);
+        break;
+
+    case GLOBAL_ITEM_LOGICAL_MINIMUM:
+        log_global_item(tag, "Found Logical Minimum", data);
+        break;
+
+    case GLOBAL_ITEM_LOGICAL_MAXIMUM:
+        log_global_item(tag, "Found Logical Maximum", data);
+        break;
+
+    default:
+        log_global_item(tag, "Skipping unknown Global item tag", data);
+        break;
+    }
+    return true;
+}
+
+
+bool process_local_item(PendingUsages *pending_usages, ParsingContext *current_context, LocalItemTag tag, int32_t data) {
+    switch (tag) {
+    case LOCAL_ITEM_USAGE:
+        if (current_context->usage_page == USAGE_PAGE_BUTTON ||
+            current_context->usage_page == USAGE_PAGE_GENERIC_DESKTOP ||
+            current_context->usage_page == USAGE_PAGE_CONSUMER) {
+            if (current_context->usage_page == USAGE_PAGE_BUTTON ||
+                data == USAGE_X_AXIS || data == USAGE_Y_AXIS || data == USAGE_WHEEL ||
+                data == USAGE_AC_PAN || data == USAGE_AC_TILT) {
+                if (!add_usage(pending_usages, (uint16_t)data)) {
+                    log_message(ERROR, __func__,
+                                (const uint8_t *)"Failed to add usage", strlen("Failed to add usage"));
+                    return false;
+                }
+                log_message(DEBUG, __func__,
+                            (const uint8_t *)"Found relevant Usage", strlen("Found relevant Usage"));
+            } else {
+                log_message(DEBUG, __func__,
+                            (const uint8_t *)"Skipped irrelevant Usage", strlen("Skipped irrelevant Usage"));
+            }
+        } else {
+            log_message(DEBUG, __func__,
+                        (const uint8_t *)"Skipped irrelevant Usage Page", strlen("Skipped irrelevant Usage Page"));
+        }
+        break;
+
+    case LOCAL_ITEM_USAGE_MINIMUM:
+        pending_usages->usage_min = (uint16_t)data;
+        log_message(DEBUG, __func__,
+                    (const uint8_t *)"Found Usage Minimum", strlen("Found Usage Minimum"));
+        break;
+
+    case LOCAL_ITEM_USAGE_MAXIMUM:
+        if (pending_usages->usage_min == 0) {
+            log_message(ERROR, __func__,
+                        (const uint8_t *)"USAGE_MAXIMUM without USAGE_MINIMUM", strlen("USAGE_MAXIMUM without USAGE_MINIMUM"));
+            return false;
+        }
+        // Restrict usage range to relevant usages
+        if ((current_context->usage_page == USAGE_PAGE_BUTTON &&
+             pending_usages->usage_min >= BUTTON_LEFT && data <= BUTTON_MAX) ||
+            (current_context->usage_page == USAGE_PAGE_GENERIC_DESKTOP &&
+             (pending_usages->usage_min >= USAGE_X_AXIS && data <= USAGE_WHEEL)) ||
+            (current_context->usage_page == USAGE_PAGE_CONSUMER &&
+             (pending_usages->usage_min >= USAGE_AC_PAN && data <= USAGE_AC_TILT))) {
+            if (!add_usage_range(pending_usages, pending_usages->usage_min, (uint16_t)data)) {
+                log_message(ERROR, __func__,
+                            (const uint8_t *)"Failed to add usage range", strlen("Failed to add usage range"));
+                return false;
+            }
+        } else {
+            log_message(DEBUG, __func__,
+                        (const uint8_t *)"Skipped irrelevant Usage Range", strlen("Skipped irrelevant Usage Range"));
+        }
+        pending_usages->usage_min = 0;
+        break;
+
+    default:
+        log_message(WARNING, __func__,
+                    (const uint8_t *)"Unknown Local item tag encountered", strlen("Unknown Local item tag encountered"));
+        break;
+    }
+    return true;
+}
+
+
+
+const char *get_button_name_enum(MouseButtons button) {
+    switch (button) {
+        case BUTTON_LEFT: return "BUTTON_LEFT";
+        case BUTTON_RIGHT: return "BUTTON_RIGHT";
+        case BUTTON_MIDDLE: return "BUTTON_MIDDLE";
+        case BUTTON_FRONT: return "BUTTON_FRONT";
+        case BUTTON_REAR: return "BUTTON_REAR";
+        case BUTTON_6: return "BUTTON_6";
+        case BUTTON_7: return "BUTTON_7";
+        case BUTTON_8: return "BUTTON_8";
+        case BUTTON_9: return "BUTTON_9";
+        case BUTTON_10: return "BUTTON_10";
+        case BUTTON_11: return "BUTTON_11";
+        case BUTTON_12: return "BUTTON_12";
+        case BUTTON_13: return "BUTTON_13";
+        case BUTTON_14: return "BUTTON_14";
+        case BUTTON_15: return "BUTTON_15";
+        case BUTTON_16: return "BUTTON_16";
+        default: return "UNKNOWN_BUTTON";
+    }
+}
+
+void log_field_info(const char *field_type, const char *field_name, uint16_t offset, uint8_t size) {
+    if (logger.current_level >= INFO) {
+        char log_message_buffer[128];
+        snprintf(log_message_buffer, sizeof(log_message_buffer),
+                 "%s: %s, Offset %d bits, Size %d bits",
+                 field_type, field_name, offset, size);
+        log_message(INFO, __func__, (const uint8_t *)log_message_buffer, strlen(log_message_buffer));
+    }
+}
+
+
+
+void assign_usage(MouseReportData *mouse_report_data, uint16_t *current_bit_offset, uint8_t size, uint16_t usage, const char *usage_type) {
+    uint16_t offset = *current_bit_offset;
+
+    if (strcmp(usage_type, "Button") == 0) {
+        int button_index = usage - BUTTON_LEFT;
+        if (button_index >= 0 && button_index <= BUTTON_MAX) {
+            mouse_report_data->button_offsets[button_index] = offset;
+            mouse_report_data->button_sizes[button_index] = size;
+            log_field_info("Button", get_button_name_enum((MouseButtons)usage), offset, size);
+        }
+    } else if (strcmp(usage_type, "Axis") == 0) {
+        if (usage == USAGE_X_AXIS) {
+            mouse_report_data->x_offset = offset;
+            mouse_report_data->x_size = size;
+        } else if (usage == USAGE_Y_AXIS) {
+            mouse_report_data->y_offset = offset;
+            mouse_report_data->y_size = size;
+        } else if (usage == USAGE_WHEEL) {
+            mouse_report_data->wheel_offset = offset;
+            mouse_report_data->wheel_size = size;
+        }
+        log_field_info("Axis", get_usage_name(USAGE_PAGE_GENERIC_DESKTOP, usage), offset, size);
+    } else if (strcmp(usage_type, "Consumer") == 0) {
+        if (usage == USAGE_AC_PAN) {
+            mouse_report_data->pan_offset = offset;
+            mouse_report_data->pan_size = size;
+            log_field_info("Consumer", "Pan", offset, size);
+        } else if (usage == USAGE_AC_TILT) {
+            mouse_report_data->tilt_offset = offset;
+            mouse_report_data->tilt_size = size;
+            log_field_info("Consumer", "Tilt", offset, size);
+        }
+    } else {
+        log_message(DEBUG, __func__, 
+                    (const uint8_t *)"Unhandled usage type", strlen("Unhandled usage type"));
+    }
+
+    *current_bit_offset += size;
+}
+
+
+
+
+
+void skip_unknown_usage(uint16_t *current_bit_offset, uint8_t size) {
+    log_message(DEBUG, __func__, 
+                (const uint8_t *)"Skipping Unknown Usage", strlen("Skipping Unknown Usage"));
+    *current_bit_offset += size;
+}
+
+
+void handle_input_usage(EndpointDescriptor *endpoint, MouseReportData *mouse_report_data, PendingUsages *pending_usages,
+                        uint8_t input_flags, ParsingContext *context, uint16_t *current_bit_offset,
+                        uint8_t field_size_bits, uint8_t current_report_count) {
+    if (context->in_mouse_collection && pending_usages->usage_count > 0) {
+        for (int u = 0; u < pending_usages->usage_count; u++) {
+            uint16_t usage = pending_usages->usages[u];
+
+            switch (context->usage_page) {
+            case USAGE_PAGE_BUTTON:
+                assign_usage(mouse_report_data, current_bit_offset, field_size_bits, usage, "Button");
+                break;
+            case USAGE_PAGE_GENERIC_DESKTOP:
+                assign_usage(mouse_report_data, current_bit_offset, field_size_bits, usage, "Axis");
+                break;
+            case USAGE_PAGE_CONSUMER:
+                assign_usage(mouse_report_data, current_bit_offset, field_size_bits, usage, "Consumer");
+                break;
+            default:
+                skip_unknown_usage(current_bit_offset, field_size_bits);
+                break;
+            }
+        }
+        pending_usages->usage_count = 0;
+    } else {
+        uint16_t total_bits = field_size_bits * current_report_count;
+        *current_bit_offset += total_bits;
+        log_message(DEBUG, __func__, 
+                    (const uint8_t *)"Skipping Input Item", strlen("Skipping Input Item"));
+    }
+}
+
+
+
+void process_item(uint16_t *current_bit_offset, uint8_t report_size, uint8_t report_count, const char *item_type) {
+    if (report_size > 0 && report_count > 0) {
+        uint16_t total_bits = report_size * report_count;
+        *current_bit_offset += total_bits;
+
+        if (logger.current_level >= DEBUG) {
+            char log_message_buffer[128];
+            snprintf(log_message_buffer, sizeof(log_message_buffer),
+                     "Skipping %d bits for %s Item (Report Size: %d, Report Count: %d).",
+                     total_bits, item_type, report_size, report_count);
+            log_message(DEBUG, __func__, (const uint8_t *)log_message_buffer, strlen(log_message_buffer));
+        }
+    } else {
+        if (logger.current_level >= WARNING) {
+            char log_message_buffer[128];
+            snprintf(log_message_buffer, sizeof(log_message_buffer),
+                     "%s Item has invalid Report Size (%d) or Report Count (%d). Bit index not updated.",
+                     item_type, report_size, report_count);
+            log_message(WARNING, __func__, (const uint8_t *)log_message_buffer, strlen(log_message_buffer));
+        }
+    }
+}
+
+void process_output_item(uint16_t *current_bit_offset, uint8_t field_size_bits, uint8_t current_report_count) {
+    process_item(current_bit_offset, field_size_bits, current_report_count, "Output");
+}
+
+void process_feature_item(uint16_t *current_bit_offset, uint8_t field_size_bits, uint8_t current_report_count) {
+    process_item(current_bit_offset, field_size_bits, current_report_count, "Feature");
+}
+
+void log_button_info(const MouseReportData *mouse_report_data) {
+    if (logger.current_level >= INFO) {
+        log_message(INFO, __func__, (const uint8_t *)"  Buttons:", 12);
+        for (int i = 1; i <= BUTTON_MAX; i++) {
+            if (mouse_report_data->button_sizes[i] > 0) {
+                char info_message[100];
+                snprintf(info_message, sizeof(info_message),
+                         "    Button %d: Offset %d, Size %d bits",
+                         i, mouse_report_data->button_offsets[i], mouse_report_data->button_sizes[i]);
+                log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+            }
+        }
+    }
+}
+
+void log_axis_info(const MouseReportData *mouse_report_data) {
+    if (logger.current_level >= INFO) {
+        if (mouse_report_data->x_size > 0) {
+            char info_message[100];
+            snprintf(info_message, sizeof(info_message),
+                     "  X-axis: Offset %d, Size %d bits",
+                     mouse_report_data->x_offset, mouse_report_data->x_size);
+            log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+        }
+        if (mouse_report_data->y_size > 0) {
+            char info_message[100];
+            snprintf(info_message, sizeof(info_message),
+                     "  Y-axis: Offset %d, Size %d bits",
+                     mouse_report_data->y_offset, mouse_report_data->y_size);
+            log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+        }
+        if (mouse_report_data->wheel_size > 0) {
+            char info_message[100];
+            snprintf(info_message, sizeof(info_message),
+                     "  Wheel: Offset %d, Size %d bits",
+                     mouse_report_data->wheel_offset, mouse_report_data->wheel_size);
+            log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+        }
+        if (mouse_report_data->pan_size > 0) {
+            char info_message[100];
+            snprintf(info_message, sizeof(info_message),
+                     "  Pan: Offset %d, Size %d bits",
+                     mouse_report_data->pan_offset, mouse_report_data->pan_size);
+            log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+        }
+        if (mouse_report_data->tilt_size > 0) {
+            char info_message[100];
+            snprintf(info_message, sizeof(info_message),
+                     "  Tilt: Offset %d, Size %d bits",
+                     mouse_report_data->tilt_offset, mouse_report_data->tilt_size);
+            log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+        }
+    }
+}
+
+bool finalize_parse(EndpointDescriptor *endpoint) {
+    if (!endpoint || !endpoint->mouse_report_data) {
+        log_message(ERROR, __func__, 
+                    (const uint8_t *)"Invalid or uninitialized EndpointDescriptor.", 45);
+        return false;
+    }
+
+    MouseReportData *mouse_report_data = endpoint->mouse_report_data;
+
+    // Log the report layout
+    char info_message[128];
+    snprintf(info_message, sizeof(info_message),
+             "Report layout for Endpoint IN: 0x%02X, OUT: 0x%02X.",
+             endpoint->in_endpoint, endpoint->out_endpoint);
+    log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+
+    // Log button and axis information
+    log_button_info(mouse_report_data);
+    log_axis_info(mouse_report_data);
+
+    // Report ID presence
+    snprintf(info_message, sizeof(info_message),
+             "Report ID Present: %s (0x%02X)",
+             endpoint->mouse_report_id != 0x00 ? "Yes" : "No",
+             endpoint->mouse_report_id);
+    log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+
+    return true;
+}
+
+
+
+void log_usage_info(const char *category, const char *usage_name, uint16_t usage) {
+    if (logger.current_level >= INFO) {
+        char info_message[100];
+        snprintf(info_message, sizeof(info_message),
+                 "%s Usage: %s (0x%04X)", category, usage_name, usage);
+        log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+    }
+}
+
+const char *get_usage_name(uint16_t usage_page, uint16_t usage) {
+    if (usage_page == USAGE_PAGE_BUTTON) {
+        log_usage_info("Button", "Button", usage);
+        return "Button";
+    }
+
+    if (usage_page == USAGE_PAGE_GENERIC_DESKTOP) {
+        switch (usage) {
+        case USAGE_X_AXIS:
+            log_usage_info("Generic Desktop", "X-axis", usage);
+            return "X-axis";
+        case USAGE_Y_AXIS:
+            log_usage_info("Generic Desktop", "Y-axis", usage);
+            return "Y-axis";
+        case USAGE_WHEEL:
+            log_usage_info("Generic Desktop", "Wheel", usage);
+            return "Wheel";
+        default:
+            log_usage_info("Generic Desktop", "Generic Desktop Usage", usage);
+            return "Generic Desktop Usage";
+        }
+    }
+
+    if (usage_page == USAGE_PAGE_CONSUMER) {
+        switch (usage) {
+        case USAGE_AC_PAN:
+            log_usage_info("Consumer", "Pan", usage);
+            return "Pan";
+        case USAGE_AC_TILT:
+            log_usage_info("Consumer", "Tilt", usage);
+            return "Tilt";
+        default:
+            log_usage_info("Consumer", "Consumer Usage", usage);
+            return "Consumer Usage";
+        }
+    }
+
+    if (usage_page == USAGE_PAGE_VENDOR_DEFINED) {
+        log_usage_info("Vendor Defined", "Vendor Defined Usage", usage);
+        return "Vendor Defined Usage";
+    }
+
+    log_usage_info("Unknown", "Unknown Usage", usage);
+    return "Unknown Usage";
+}
+
+void print_mouse_report_summary(const MouseReportData *report_data) {
+    if (report_data == NULL) {
+        log_message(ERROR, __func__, (const uint8_t *)"report_data is NULL", 20);
+        return;
+    }
+
+    log_message(INFO, __func__, (const uint8_t *)"=== Mouse Report Summary ===", 29);
+    log_button_info(report_data);
+    log_axis_info(report_data);
+
+    if (logger.current_level >= INFO) {
+        char info_message[100];
+        snprintf(info_message, sizeof(info_message),
+                 "Endpoints:"
+                 "  IN Endpoint: 0x%02X"
+                 "  OUT Endpoint: 0x%02X",
+                 report_data->in_endpoint_ptr ? *report_data->in_endpoint_ptr : 0x00,
+                 report_data->out_endpoint_ptr ? *report_data->out_endpoint_ptr : 0x00);
+        log_message(INFO, __func__, (const uint8_t *)info_message, strlen(info_message));
+    }
+}
+
+
+
+void log_mouse_report_data() {
+    if (logger.current_level < INFO) {
+        return; // Only log if the log level is INFO or higher
+    }
+
+    // Assuming the structure is globally available as `MouseReportData *MouseReportData_ptr`
+    if (MouseReportData_ptr == NULL) {
+        log_message(ERROR, __func__, (const uint8_t *)"MouseReportData is NULL", 23);
+        return;
+    }
+
+    MouseReportData *data = MouseReportData_ptr;
+
+    log_message(INFO, __func__, (const uint8_t *)"\n\n********** MOUSE REPORT SUMMARY **********\n\n", 46);
+
+    // Print Button Information
+    for (int i = 1; i <= BUTTON_MAX; i++) {
+        if (data->button_sizes[i] > 0) {
+            char button_info[128];
+            snprintf(button_info, sizeof(button_info),
+                     "Button %d: Offset %d bits, Size %d bits, Locked: %s",
+                     i, data->button_offsets[i], data->button_sizes[i],
+                     data->button_locks[i] ? "Yes" : "No");
+            log_message(INFO, __func__, (const uint8_t *)button_info, strlen(button_info));
+        }
+    }
+
+    // Print Axis Information
+    if (data->x_size > 0) {
+        char x_info[64];
+        snprintf(x_info, sizeof(x_info),
+                 "X-axis: Offset %d bits, Size %d bits",
+                 data->x_offset, data->x_size);
+        log_message(INFO, __func__, (const uint8_t *)x_info, strlen(x_info));
+    }
+    if (data->y_size > 0) {
+        char y_info[64];
+        snprintf(y_info, sizeof(y_info),
+                 "Y-axis: Offset %d bits, Size %d bits",
+                 data->y_offset, data->y_size);
+        log_message(INFO, __func__, (const uint8_t *)y_info, strlen(y_info));
+    }
+    if (data->wheel_size > 0) {
+        char wheel_info[64];
+        snprintf(wheel_info, sizeof(wheel_info),
+                 "Wheel: Offset %d bits, Size %d bits",
+                 data->wheel_offset, data->wheel_size);
+        log_message(INFO, __func__, (const uint8_t *)wheel_info, strlen(wheel_info));
+    }
+    if (data->pan_size > 0) {
+        char pan_info[64];
+        snprintf(pan_info, sizeof(pan_info),
+                 "Pan: Offset %d bits, Size %d bits",
+                 data->pan_offset, data->pan_size);
+        log_message(INFO, __func__, (const uint8_t *)pan_info, strlen(pan_info));
+    }
+    if (data->tilt_size > 0) {
+        char tilt_info[64];
+        snprintf(tilt_info, sizeof(tilt_info),
+                 "Tilt: Offset %d bits, Size %d bits",
+                 data->tilt_offset, data->tilt_size);
+        log_message(INFO, __func__, (const uint8_t *)tilt_info, strlen(tilt_info));
+    }
+
+    // Print Endpoints and Report Size
+    char endpoint_info[128];
+    snprintf(endpoint_info, sizeof(endpoint_info),
+             "Endpoints: IN 0x%02X, OUT 0x%02X; Mouse Report Size: %d bytes",
+             data->in_endpoint_ptr ? *data->in_endpoint_ptr : 0x00,
+             data->out_endpoint_ptr ? *data->out_endpoint_ptr : 0x00,
+             data->mouse_report_size);
+    log_message(INFO, __func__, (const uint8_t *)endpoint_info, strlen(endpoint_info));
+
+    log_message(INFO, __func__, (const uint8_t *)"\n\n********** END OF MOUSE REPORT **********\n\n", 46);
+}

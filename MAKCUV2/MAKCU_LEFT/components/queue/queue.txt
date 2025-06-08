@@ -1,0 +1,338 @@
+
+
+
+
+
+// queue.c
+#include "queue.h"              // Include the updated header
+#include "types.h"              // Include types.h for type definitions
+#include "usbd_core.h"          // CherryUSB header for USB-related functions
+
+#include <stdio.h>              // For printf
+#include <string.h>             // For memcpy
+#include "esp_log.h"            // ESP logging
+#include "Serial.h"
+#include <stdatomic.h>
+
+// Define the tag for logging
+//static const char *TAG = "USB_Queue";
+
+// Flag indicating if HID is busy
+atomic_bool HID_Busy = false; 
+
+// USB data queue handle
+static QueueHandle_t usb_queue = NULL;
+
+// Command queue handle for Queue Manager Task
+static QueueHandle_t command_queue = NULL;
+
+// External buffer and state
+PendingModification pending_mods[MAX_ENDPOINTS] = {0};
+
+// Flag to indicate whether the event timed out
+bool timeout_flag = false;
+
+// Timer handle (Removed as per solution)
+// TimerHandle_t countdown_timer;
+
+/**
+ * @brief Initializes the USB queue.
+ */
+void init_usb_queue(void) {
+    // ESP_LOGI(TAG, "Initializing USB queue...");
+    if (usb_queue == NULL) {
+        usb_queue = xQueueCreate(MAX_QUEUE_SIZE, sizeof(QueueItem));
+        if (usb_queue == NULL) {
+            // ESP_LOGE(TAG, "Unable to create USB queue");
+        } else {
+            // ESP_LOGI(TAG, "USB queue created successfully with size %d", MAX_QUEUE_SIZE);
+        }
+    } else {
+        // ESP_LOGW(TAG, "USB queue already initialized");
+    }
+}
+
+/**
+ * @brief Initializes the command queue for the Queue Manager Task.
+ */
+void init_command_queue(void) {
+    // ESP_LOGI(TAG, "Initializing Command Queue...");
+    if (command_queue == NULL) {
+        command_queue = xQueueCreate(COMMAND_QUEUE_SIZE, sizeof(QueueCommand));
+        if (command_queue == NULL) {
+            // ESP_LOGE(TAG, "Unable to create Command Queue");
+        } else {
+            // ESP_LOGI(TAG, "Command Queue created successfully with size %d", COMMAND_QUEUE_SIZE);
+        }
+    } else {
+        // ESP_LOGW(TAG, "Command Queue already initialized");
+    }
+}
+
+/**
+ * @brief Initializes system components: queues, Queue Manager Task, timers, etc.
+ */
+void initialize_Queue(void) {
+    // ESP_LOGI(TAG, "Initializing system components...");
+
+    // Initialize usb_queue
+    init_usb_queue();
+
+    // Initialize command_queue
+    init_command_queue();
+
+    // Create the Queue Manager Task
+    if (xTaskCreate(queue_manager_task, "QueueManager", 4096, NULL, 4, NULL) != pdPASS) {
+        // ESP_LOGE(TAG, "Failed to create Queue Manager Task");
+    } else {
+        // ESP_LOGI(TAG, "Queue Manager Task created successfully");
+    }
+
+    // Create the USB processing task
+    if (xTaskCreate(process_usb_queue_task, "USBProcessor", 4096, NULL, 5, NULL) != pdPASS) {
+        // ESP_LOGE(TAG, "Failed to create USB Processor Task");
+    } else {
+        // ESP_LOGI(TAG, "USB Processor Task created successfully");
+    }
+
+}
+
+/**
+ * @brief Queue Manager Task that handles all operations on the usb_queue.
+ */
+void queue_manager_task(void *pvParameters) {
+    QueueCommand cmd;
+
+    while (1) {
+        // Wait indefinitely for the next command
+        if (xQueueReceive(command_queue, &cmd, portMAX_DELAY) == pdPASS) {
+            switch (cmd.type) {
+                case CMD_ADD_ITEM:
+                    // Reset the timer (Removed timer logic)
+                    /*
+                    reset_timer();
+                    */
+
+                    if (cmd.high_priority) {
+                        // Clear the entire usb_queue
+                        // ESP_LOGI(TAG, "Processing high priority command: Clearing USB queue");
+                        QueueItem removed_item;
+                        while (xQueueReceive(usb_queue, &removed_item, 0) == pdPASS) {
+                            // Optionally handle removed items
+                            // For example, you might log or process them
+                        }
+                    } else {
+                        // Check if the queue has space; if not, remove the oldest item
+                        if (uxQueueSpacesAvailable(usb_queue) == 0) {
+                            // ESP_LOGI(TAG, "USB queue full. Removing oldest item.");
+                            QueueItem removed_item;
+                            if (xQueueReceive(usb_queue, &removed_item, 0) != pdPASS) {
+                                // ESP_LOGE(TAG, "Failed to remove oldest item from USB queue");
+                            }
+                        }
+                    }
+
+                    // Add the new item to the usb_queue
+                    if (xQueueSend(usb_queue, &cmd.item, portMAX_DELAY) != pdPASS) {
+                        // ESP_LOGE(TAG, "Failed to add item to USB queue");
+                    } else {
+                        // ESP_LOGD(TAG, "Item added to USB queue: BusID=%d, EP=%d, Length=%d", 
+                        //          cmd.item.busid, cmd.item.ep, cmd.item.data_length);
+                    }
+                    break;
+
+                // Handle other command types as needed
+
+                default:
+                    // ESP_LOGW(TAG, "Unknown command type received: %d", cmd.type);
+                    break;
+            }
+        }
+    }
+}
+
+/**
+ * @brief Adds an item to the USB queue in a thread-safe manner.
+ * 
+ * @param busid        The bus ID.
+ * @param ep           The endpoint.
+ * @param payload      Pointer to the data payload.
+ * @param data_length  Length of the data payload.
+ * @param high_priority If true, the item is treated as high priority.
+ * @param from_isr     If true, the function is called from an ISR context.
+ * @return true        If a higher priority task was woken (only relevant for ISR calls).
+ * @return false       Otherwise.
+ */
+
+#define TAG "Commands_Mouse"
+
+bool add_to_queue(uint8_t busid, uint8_t ep, const uint8_t *payload, uint16_t data_length, bool high_priority, bool from_isr)
+{
+    if (command_queue == NULL)
+    {
+        // ESP_LOGE(TAG, "Command queue is not initialized.");
+        return false;
+    }
+
+    // Log the raw bytes in full
+    //ESP_LOGI(TAG, "Adding to queue - Endpoint: 0x%02X, Length: %d, High Priority: %s, From ISR: %s, Data: ",
+     //        ep, data_length, high_priority ? "Yes" : "No", from_isr ? "Yes" : "No");
+
+    //for (int i = 0; i < data_length; i++)
+    //{
+   //     ESP_LOGI(TAG, "%02X ", payload[i]);
+   // }
+
+    //ESP_LOGI(TAG, ""); // Ensure a newline after the data output
+
+    // Prepare the command
+    QueueCommand cmd;
+    cmd.type = CMD_ADD_ITEM;
+    cmd.item.busid = busid;
+    cmd.item.ep = ep;
+    cmd.item.data_length = data_length;
+
+    // Ensure payload does not exceed the data buffer size
+    if (data_length > sizeof(cmd.item.data)) {
+        // ESP_LOGE(TAG, "Payload size %d exceeds buffer size %d. Truncating.", data_length, (int)sizeof(cmd.item.data));
+        data_length = sizeof(cmd.item.data);
+    }
+    memcpy(cmd.item.data, payload, data_length);
+    cmd.high_priority = high_priority;
+
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    bool success = false;
+
+    if (from_isr) {
+        // Send the command from ISR context
+        if (xQueueSendFromISR(command_queue, &cmd, &xHigherPriorityTaskWoken) != pdPASS) {
+            // ESP_LOGE(TAG, "Failed to send add item command from ISR");
+            success = false;
+        } else {
+            // success now indicates if a higher priority task was woken
+            success = (xHigherPriorityTaskWoken == pdTRUE);
+        }
+    } else {
+        // Send the command from task context
+        if (xQueueSend(command_queue, &cmd, portMAX_DELAY) != pdPASS) {
+            // ESP_LOGE(TAG, "Failed to send add item command");
+            success = false;
+        } else {
+            // Correctly set success to true when xQueueSend succeeds
+            success = true;
+        }
+    }
+
+    return success;
+}
+
+/**
+ * @brief Handles COM commands by adding them to the queue as high priority.
+ * 
+ * @param ep                     The endpoint.
+ * @param sendMouseCommand_buffer Pointer to the command data.
+ * @param length                 Length of the command data.
+ */
+void handle_com_command(uint8_t ep, uint8_t *sendMouseCommand_buffer, uint16_t length) {
+    if (length > MAX_MOD_SIZE) {
+        // ESP_LOGW(TAG, "Command length %d exceeds MAX_MOD_SIZE %d. Truncating.", length, MAX_MOD_SIZE);
+        length = MAX_MOD_SIZE;
+    }
+
+    // Print raw bytes for debugging
+    
+  //  printf("[DEBUG] Sending raw bytes to endpoint 0x%02X, length: %d - Data: ", ep, length);
+ //   for (int i = 0; i < length; i++) {
+ //       printf("%02X ", sendMouseCommand_buffer[i]);
+ //   }
+ //   printf("\n");
+    
+
+    // Add the command to the queue with high priority (from_isr = false)
+    bool added = add_to_queue(0, ep, sendMouseCommand_buffer, length, true, false);
+    if (!added) {
+        // ESP_LOGE(TAG, "Failed to add COM command to queue.");
+    }
+}
+
+
+/**
+ * @brief Task to process items in the USB queue.
+ */
+void process_usb_queue_task(void *pvParameters) {
+    QueueItem item;
+
+    while (1) {
+        // Retrieve the next item from the queue
+        if (xQueueReceive(usb_queue, &item, portMAX_DELAY) == pdPASS) {
+            // Send the modified item
+            send_queue_message(item.busid, item.ep, item.data, item.data_length);
+
+            // Delay for rate management to control processing speed
+            vTaskDelay(pdMS_TO_TICKS(QUEUE_PROCESS_DELAY_MS)); // 1 ms delay
+        }
+    }
+}
+
+/**
+ * @brief Sends a message from the queue to the USB endpoint.
+ * 
+ * @param busid       The bus ID.
+ * @param ep          The endpoint.
+ * @param payload     Pointer to the data payload.
+ * @param data_length Length of the data payload.
+ */
+void send_queue_message(uint8_t busid, uint8_t ep, const uint8_t* payload, uint16_t data_length) {
+    if (data_length > sizeof(in_buffer)) {
+        // ESP_LOGE(TAG, "Data length %d exceeds in_buffer size %d. Truncating.", data_length, (int)sizeof(in_buffer));
+        data_length = sizeof(in_buffer);
+    }
+
+    memcpy(in_buffer, payload, data_length);
+    // ESP_LOGD(TAG, "Sending data to USB endpoint: BusID=%d, EP=%d, Length=%d", busid, ep, data_length);
+
+    // Start USB write operation
+    usbd_ep_start_write(busid, ep, in_buffer, (uint32_t)data_length);
+
+    HID_Busy = true;  // Set state to busy; ensure a callback to reset when done
+}
+
+/**
+ * @brief Example ISR handler that adds to the queue.
+ *        Modify this function based on your actual ISR requirements.
+ */
+void some_isr_handler() {
+    uint8_t ep = 1; // Example endpoint
+    uint8_t data[] = {0xAA, 0xBB, 0xCC}; // Example data
+    uint16_t length = sizeof(data);
+
+    // Add to queue from ISR context (from_isr = true)
+    bool success = add_to_queue(0, ep, data, length, false, true);
+    if (!success) {
+        // ESP_LOGE(TAG, "Failed to add item to queue from ISR.");
+    }
+}
+
+/**
+ * @brief Callback to reset HID_Busy flag after USB transfer completion.
+ *        This function should be linked to the USB stack's transfer completion callback.
+ * 
+ * @param busid  The bus ID.
+ * @param ep     The endpoint.
+ * @param status The status of the USB transfer.
+ */
+
+// Cannot log inside the callback
+
+// Updated callback function with correct signature
+void usb_transfer_complete_callback(uint8_t busid, uint8_t ep, uint32_t status) {
+ //   esp_err_t err = (esp_err_t)status; // Cast from uint32_t to esp_err_t
+
+//    if (err == ESP_OK) {
+  //       ESP_LOGI(TAG, "USB transfer completed successfully: BusID=%d, EP=%d", busid, ep);
+//    } else {
+//         ESP_LOGI(TAG, "USB transfer failed: BusID=%d, EP=%d, Status=%d", busid, ep, err);
+//    }
+    
+    HID_Busy = false;
+}

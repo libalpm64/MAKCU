@@ -1,0 +1,900 @@
+#include "Commands_Mouse.h"  // or whatever headers you use
+
+// Removed unused global:
+// bool frame_is_empty = false;
+
+CachedFrame last_cached_frame = { {0}, 0 };
+
+// Updated struct: removed ep_active and ep_num, keep only "in_use" as an atomic flag
+MouseInstance g_mice[MAX_MICE] = {
+    [0 ... MAX_MICE-1] = {
+        .in_use = false,
+        .ep_desc = NULL,
+        /* .ep_num = -1,   // removed as requested */
+        /* .ep_active = false, // removed to unify "in_use" vs. "ep_active" */
+        .last_frame_was_empty = false
+    }
+};
+
+int active_mouse_index = -1;
+
+SemaphoreHandle_t g_mice_lock = NULL;
+
+// Forward declarations
+int find_mouse_index_by_descriptor(EndpointDescriptor *desc);
+
+void init_mice_lock(void) {
+    if (!g_mice_lock) {
+        g_mice_lock = xSemaphoreCreateMutex();
+    }
+}
+
+void lock_mice_array(void) {
+    if (g_mice_lock) {
+        xSemaphoreTake(g_mice_lock, portMAX_DELAY);
+    }
+}
+
+void unlock_mice_array(void) {
+    if (g_mice_lock) {
+        xSemaphoreGive(g_mice_lock);
+    }
+}
+
+// [REMOVED] set_mouse_endpoint_active(int index) if no longer needed
+
+void activate_mouse(int index)
+{
+    if (index < 0 || index >= MAX_MICE) {
+        if (logger && logger->current_level >= DEBUG) {
+            char dbg[80];
+            snprintf(dbg, sizeof(dbg),
+                     "activate_mouse called with invalid index=%d", index);
+            log_message(DEBUG, __func__, (const uint8_t *)dbg, strlen(dbg));
+        }
+        return;
+    }
+
+    // Lock for modifying active_mouse_index and consistency in g_mice array pointer usage
+    lock_mice_array();
+
+    if (logger && logger->current_level >= DEBUG) {
+        char dbg[80];
+        snprintf(dbg, sizeof(dbg),
+                 "Activating mouse %d (was_in_use=%s)",
+                 index, atomic_load(&g_mice[index].in_use) ? "true" : "false");
+        log_message(DEBUG, __func__, (const uint8_t *)dbg, strlen(dbg));
+    }
+
+    // Use only the atomic flag for "in_use"/"active"
+    atomic_store(&g_mice[index].in_use, true);
+
+    // Deactivate old active if different
+    if (active_mouse_index != -1 && active_mouse_index != index) {
+        deactivate_mouse(active_mouse_index);
+    }
+    active_mouse_index = index;
+
+    unlock_mice_array();
+
+    if (logger && logger->current_level >= INFO) {
+        char msg[120];
+        snprintf(msg, sizeof(msg),
+                 "Activated mouse %d as active_mouse_index (old might be deactivated).",
+                 index);
+        log_message(INFO, __func__, (const uint8_t *)msg, strlen(msg));
+    }
+}
+
+void deactivate_mouse(int index)
+{
+    if (index < 0 || index >= MAX_MICE) {
+        return;
+    }
+
+    lock_mice_array();
+    atomic_store(&g_mice[index].in_use, false);
+
+    if (active_mouse_index == index) {
+        active_mouse_index = -1;
+    }
+    unlock_mice_array();
+
+    if (logger && logger->current_level >= INFO) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "Deactivated mouse %d.", index);
+        log_message(INFO, __func__, (const uint8_t *)msg, strlen(msg));
+    }
+}
+
+
+// [OPTIMIZATION NOTE] If always set, we no longer do a fallback here:
+int find_mouse_index_by_descriptor(EndpointDescriptor *desc) {
+    if (!desc) return -1;
+
+    for (int i = 0; i < MAX_MICE; i++) {
+        // We do not check in_use here unless you want to
+        if (g_mice[i].ep_desc == desc) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void initialize_endpoint_lookup() {
+    init_mice_lock();
+
+    for (int i = 0; i < MAX_ENDPOINTS; i++) {
+        for (int j = 0; j < MAX_DESCRIPTOR_ENTRIES; j++) {
+            endpoint_lookup[i][j] = -1;
+        }
+    }
+
+    for (int i = 0; i < MAX_ENDPOINTS; i++) {
+        uint8_t in_ep_address = endpoint_descriptors[i].in_endpoint;
+        uint8_t ep_num = in_ep_address & 0x0F;
+
+        if (ep_num == 0 || ep_num >= MAX_ENDPOINTS) {
+            continue;
+        }
+
+        if (endpoint_descriptors[i].is_mouse) {
+            int j = 0;
+            while ((j < MAX_DESCRIPTOR_ENTRIES) && (endpoint_lookup[ep_num][j] != -1)) {
+                j++;
+            }
+            if (j < MAX_DESCRIPTOR_ENTRIES) {
+                endpoint_lookup[ep_num][j] = i;
+            }
+
+            lock_mice_array();
+            for (int k = 0; k < MAX_MICE; k++) {
+                if (!atomic_load(&g_mice[k].in_use) && (g_mice[k].ep_desc == NULL)) {
+                    g_mice[k].ep_desc = &endpoint_descriptors[i];
+                    endpoint_descriptors[i].associated_mouse_index = k;
+
+                    unlock_mice_array();
+                    if (logger && logger->current_level >= INFO) {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg),
+                                 "Assigned mouse endpoint descriptor %d to g_mice[%d]. Not yet active.",
+                                 i, k);
+                        log_message(INFO, __func__, (const uint8_t *)msg, strlen(msg));
+                    }
+                    // Instead of goto, we just break out:
+                    break;
+                }
+            }
+            unlock_mice_array();
+        }
+    }
+}
+
+
+void set_bitmap_bits(uint16_t *bitmap, uint16_t offset, uint16_t size) {
+    for (uint16_t bit = 0; bit < size; bit++) {
+        if ((offset + bit) < 16) {
+            *bitmap |= (1 << (offset + bit));
+        }
+    }
+}
+
+void clear_bitmap_bits(uint16_t *bitmap, uint16_t offset, uint16_t size) {
+    for (uint16_t bit = 0; bit < size; bit++) {
+        if ((offset + bit) < 16) {
+            *bitmap &= ~(1 << (offset + bit));
+        }
+    }
+}
+
+uint8_t extract_bits_from_buffer(const uint8_t *buffer, uint16_t offset, uint8_t size) {
+    uint16_t byte_index = offset / 8;
+    uint8_t bit_index = offset % 8;
+    uint16_t mask = (1 << size) - 1;
+    return (buffer[byte_index] >> bit_index) & mask;
+}
+
+void set_bits_in_endpoint_buffer(uint8_t *buffer, uint16_t offset, uint8_t size) {
+    for (uint8_t bit = 0; bit < size; bit++) {
+        uint16_t current_offset = offset + bit;
+        uint16_t byte_index = current_offset / 8;
+        uint8_t bit_index = current_offset % 8;
+        buffer[byte_index] |= (1 << bit_index);
+    }
+}
+
+void clear_bits_in_endpoint_buffer(uint8_t *buffer, uint16_t offset, uint8_t size) {
+    for (uint8_t bit = 0; bit < size; bit++) {
+        uint16_t current_offset = offset + bit;
+        uint16_t byte_index = current_offset / 8;
+        uint8_t bit_index = current_offset % 8;
+        buffer[byte_index] &= ~(1 << bit_index);
+    }
+}
+
+EndpointDescriptor* find_endpoint_by_id(uint8_t endpoint_id) {
+    for (int i = 0; i < MAX_ENDPOINTS; i++) {
+        if (endpoint_descriptors[i].in_endpoint == endpoint_id ||
+            endpoint_descriptors[i].out_endpoint == endpoint_id) {
+            return &endpoint_descriptors[i];
+        }
+    }
+    return NULL;
+}
+
+bool insert_data_at_offset(uint8_t *buffer, size_t buffer_size, size_t offset,
+                           const uint8_t *data, size_t data_size) {
+    if (offset + data_size > buffer_size) {
+        return false;
+    }
+    memcpy(buffer + offset, data, data_size);
+    return true;
+}
+
+void pack_bits_into_bytes(const uint16_t *states, size_t num_buttons,
+                          uint8_t *buffer, size_t buffer_size) {
+    size_t required_size = (num_buttons / 8) + ((num_buttons % 8) ? 1 : 0);
+    if (buffer_size < required_size) {
+        if (logger && logger->current_level >= WARNING) {
+            log_message(WARNING, __func__,
+                        (const uint8_t *)"Insufficient buffer size for packing bits.", 43);
+        }
+        return;
+    }
+
+    memset(buffer, 0, buffer_size);
+
+    for (size_t i = 0; i < num_buttons; i++) {
+        if (states[i] & 0x01) {
+            buffer[i / 8] |= (1 << (i % 8));
+        }
+    }
+}
+
+void get_button_states(EndpointDescriptor *endpoint, uint8_t *state_buffer, size_t buffer_size) {
+    if (endpoint == NULL || endpoint->mouse_report_data == NULL) {
+        if (logger && logger->current_level >= ERROR) {
+            log_message(ERROR, __func__,
+                        (const uint8_t *)"Invalid endpoint or mouse_report_data is NULL", 47);
+        }
+        return;
+    }
+    pack_bits_into_bytes(endpoint->mouse_report_data->button_states,
+                         MAX_BUTTONS, state_buffer, buffer_size);
+}
+
+void get_button_locks(EndpointDescriptor *endpoint, uint8_t *lock_buffer, size_t buffer_size) {
+    if (endpoint == NULL || endpoint->mouse_report_data == NULL) {
+        if (logger && logger->current_level >= ERROR) {
+            log_message(ERROR, __func__,
+                        (const uint8_t *)"Invalid endpoint or mouse_report_data is NULL", 47);
+        }
+        return;
+    }
+    pack_bits_into_bytes(endpoint->mouse_report_data->button_locks,
+                         MAX_BUTTONS, lock_buffer, buffer_size);
+}
+
+bool get_axis_locks(EndpointDescriptor *endpoint, uint8_t *axis_lock_buffer, size_t buffer_size) {
+    if (endpoint == NULL || endpoint->mouse_report_data == NULL) {
+        if (logger && logger->current_level >= ERROR) {
+            log_message(ERROR, __func__,
+                        (const uint8_t *)"Invalid endpoint or mouse_report_data is NULL", 47);
+        }
+        return false;
+    }
+
+    if (buffer_size < 2) {
+        if (logger && logger->current_level >= WARNING) {
+            log_message(WARNING, __func__,
+                        (const uint8_t *)"Insufficient buffer size for axis locks.", 46);
+        }
+        return false;
+    }
+
+    axis_lock_buffer[0] = endpoint->mouse_report_data->axis_lock_x;
+    axis_lock_buffer[1] = endpoint->mouse_report_data->axis_lock_y;
+
+    return true;
+}
+
+
+void Get_Actual_button_states(MouseReportData *mouse_data,
+                              const uint8_t *buffer, size_t buffer_length,
+                              uint16_t offset_shift_bits) {
+    if (mouse_data == NULL || buffer == NULL) {
+        if (logger && logger->current_level >= ERROR) {
+            log_message(ERROR, __func__,
+                        (const uint8_t *)"mouse_data or buffer is NULL in Get_Actual_button_states",
+                        47);
+        }
+        return;
+    }
+
+    // Use size_t for the loop
+    for (size_t btn = 0; btn < MAX_BUTTONS; btn++) {
+        uint16_t button_bit_position = mouse_data->button_offsets[btn] + offset_shift_bits;
+        uint16_t byte_pos = button_bit_position / 8;
+        uint8_t bit_pos = button_bit_position % 8;
+
+        if (byte_pos < buffer_length) {
+            uint8_t buffer_value = buffer[byte_pos];
+            uint8_t bit_mask = (1 << bit_pos);
+            uint8_t button_state = (buffer_value & bit_mask) ? 1 : 0;
+            mouse_data->cached_button_states[btn] = button_state;
+        } else {
+            mouse_data->cached_button_states[btn] = 0;
+            if (logger && logger->current_level >= WARNING) {
+                char log_msg[128];
+                snprintf(log_msg, sizeof(log_msg),
+                         "Button %zu bit position (%u) out of buffer bounds (buffer_length=%zu).",
+                         btn + 1, button_bit_position, buffer_length);
+                log_message(WARNING, __func__, (const uint8_t *)log_msg, strlen(log_msg));
+            }
+        }
+    }
+}
+
+int get_endpoint_descriptors(uint8_t ep_num, int *desc_indices, int max_entries) {
+    if (ep_num >= MAX_ENDPOINTS) {
+        if (logger && logger->current_level >= WARNING) {
+            char log_buffer[128];
+            snprintf(log_buffer, sizeof(log_buffer),
+                     "Attempted to retrieve descriptors for invalid endpoint number: %u",
+                     ep_num);
+            log_message(WARNING, __func__, (const uint8_t *)log_buffer, strlen(log_buffer));
+        }
+        return 0;
+    }
+
+    int count = 0;
+    for (int j = 0; j < MAX_DESCRIPTOR_ENTRIES && count < max_entries; j++) {
+        int desc_index = endpoint_lookup[ep_num][j];
+        if (desc_index != -1) {
+            if (desc_index < 0 || desc_index >= MAX_ENDPOINT_DESCRIPTORS) {
+                if (logger && logger->current_level >= WARNING) {
+                    char log_buffer[128];
+                    snprintf(log_buffer, sizeof(log_buffer),
+                             "Descriptor index %d out of bounds for endpoint %u",
+                             desc_index, ep_num);
+                    log_message(WARNING, __func__, (const uint8_t *)log_buffer,
+                                strlen(log_buffer));
+                }
+                continue;
+            }
+            desc_indices[count++] = desc_index;
+        }
+    }
+
+    return count;
+}
+
+void clear_bit_in_buffer(uint8_t *buffer, size_t buffer_size, size_t bit_pos) {
+    if (bit_pos >= buffer_size * 8) {
+        if (logger && logger->current_level >= ERROR) {
+            char log_msg[64];
+            snprintf(log_msg, sizeof(log_msg),
+                     "Error: Bit position %zu out of buffer bounds.", bit_pos);
+            log_message(ERROR, __func__, (const uint8_t *)log_msg, strlen(log_msg));
+        }
+        return;
+    }
+    size_t byte_pos = bit_pos / 8;
+    size_t bit_in_byte = bit_pos % 8;
+    buffer[byte_pos] &= ~(1 << bit_in_byte);
+}
+
+void clear_data_in_buffer(uint8_t *buffer, size_t buffer_size, size_t byte_offset, size_t size) {
+    if (byte_offset + size > buffer_size) {
+        if (logger && logger->current_level >= ERROR) {
+            char log_msg[64];
+            snprintf(log_msg, sizeof(log_msg),
+                     "Error: Data range [%zu, %zu] out of buffer bounds.",
+                     byte_offset, byte_offset + size);
+            log_message(ERROR, __func__, (const uint8_t *)log_msg, strlen(log_msg));
+        }
+        return;
+    }
+    memset(buffer + byte_offset, 0, size);
+}
+
+void set_bit_in_buffer(uint8_t *buffer, size_t buffer_size, size_t bit_pos) {
+    if (bit_pos >= buffer_size * 8) {
+        if (logger && logger->current_level >= ERROR) {
+            char log_msg[64];
+            snprintf(log_msg, sizeof(log_msg),
+                     "Error: Bit position %zu out of buffer bounds.", bit_pos);
+            log_message(ERROR, __func__, (const uint8_t *)log_msg, strlen(log_msg));
+        }
+        return;
+    }
+    size_t byte_pos = bit_pos / 8;
+    size_t bit_in_byte = bit_pos % 8;
+    buffer[byte_pos] |= (1 << bit_in_byte);
+}
+
+int find_mouse_index(EndpointDescriptor *endpoint, MouseReportData **mouse_data) {
+    if (endpoint == NULL) {
+        if (logger && logger->current_level >= ERROR) {
+            log_message(ERROR, __func__,
+                        (const uint8_t *)"Error: Endpoint is NULL", 22);
+        }
+        return -1;
+    }
+
+    // We assume associated_mouse_index is always correct:
+    int i = endpoint->associated_mouse_index;
+    if (i >= 0 && i < MAX_MICE) {
+        if (g_mice[i].ep_desc == endpoint && g_mice[i].ep_desc->mouse_report_data != NULL) {
+            *mouse_data = g_mice[i].ep_desc->mouse_report_data;
+            return i;
+        }
+        if (logger && logger->current_level >= ERROR) {
+            log_message(ERROR, __func__,
+                        (const uint8_t *)"Error: MouseReportData is NULL or mismatch", 40);
+        }
+        return -1;
+    }
+
+    // If truly always set, no fallback. 
+    if (logger && logger->current_level >= ERROR) {
+        log_message(ERROR, __func__,
+                    (const uint8_t *)"Error: associated_mouse_index invalid or out of range", 53);
+    }
+    return -1;
+}
+
+void write_pending_move(EndpointDescriptor *endpoint, int16_t x_move, int16_t y_move)
+{
+    MouseReportData *mouse_data = NULL;
+    int mouse_index = find_mouse_index(endpoint, &mouse_data);
+
+    if (mouse_index == -1 || mouse_data == NULL) {
+        return;
+    }
+
+    mouse_data->pending_x_move = x_move;
+    mouse_data->pending_y_move = y_move;
+}
+
+void write_pending_wheel_move(EndpointDescriptor *endpoint, int8_t wheel_move)
+{
+    MouseReportData *mouse_data = NULL;
+    int mouse_index = find_mouse_index(endpoint, &mouse_data);
+
+    if (mouse_index == -1 || mouse_data == NULL) {
+        return;
+    }
+
+    mouse_data->pending_wheel_move = wheel_move;
+}
+
+void set_button_state(EndpointDescriptor *endpoint, uint16_t button, bool state) {
+    MouseReportData *mouse_data = NULL;
+    int mouse_index = find_mouse_index(endpoint, &mouse_data);
+
+    if (mouse_index == -1 || mouse_data == NULL) {
+        return;
+    }
+
+    if (button < BUTTON_LEFT || button > BUTTON_MAX) {
+        if (logger && logger->current_level >= WARNING) {
+            char log_msg[64];
+            snprintf(log_msg, sizeof(log_msg), "Button %u is out of range.", button);
+            log_message(WARNING, __func__, (const uint8_t *)log_msg, strlen(log_msg));
+        }
+        return;
+    }
+
+    uint16_t button_index = button - 1;
+    mouse_data->button_states[button_index] = state ? 1 : 0;
+}
+
+void set_button_lock(EndpointDescriptor *endpoint, uint16_t button_enum, uint8_t lock_state) {
+    MouseReportData *mouse_data = NULL;
+    int mouse_index = find_mouse_index(endpoint, &mouse_data);
+
+    if (mouse_index == -1 || mouse_data == NULL) {
+        return;
+    }
+
+    if (button_enum < BUTTON_LEFT || button_enum > MAX_BUTTONS) {
+        if (logger && logger->current_level >= ERROR) {
+            const char *error_message = "Invalid button_enum value";
+            log_message(ERROR, __func__, (const uint8_t *)error_message,
+                        strlen(error_message));
+        }
+        return;
+    }
+
+    uint16_t button_index = button_enum - 1;
+    mouse_data->button_locks[button_index] = lock_state;
+}
+
+const char* get_axis_lock_name(AxisLocks axis_lock_enum) {
+    switch (axis_lock_enum) {
+        case AXIS_LOCK_MX:
+            return "axis_lock_x(";
+        case AXIS_LOCK_MY:
+            return "axis_lock_y(";
+        default:
+            return "UNKNOWN_AXIS_LOCK";
+    }
+}
+
+void set_axis_lock_x(EndpointDescriptor *endpoint, bool lock) {
+    if (endpoint == NULL || endpoint->mouse_report_data == NULL) {
+        if (logger && logger->current_level >= ERROR) {
+            log_message(ERROR, __func__,
+                        (const uint8_t *)"Invalid endpoint or mouse_report_data is NULL", 46);
+        }
+        return;
+    }
+    endpoint->mouse_report_data->axis_lock_x = lock ? 1 : 0;
+}
+
+void set_axis_lock_y(EndpointDescriptor *endpoint, bool lock) {
+    if (endpoint == NULL || endpoint->mouse_report_data == NULL) {
+        if (logger && logger->current_level >= ERROR) {
+            log_message(ERROR, __func__,
+                        (const uint8_t *)"Invalid endpoint or mouse_report_data is NULL", 46);
+        }
+        return;
+    }
+    endpoint->mouse_report_data->axis_lock_y = lock ? 1 : 0;
+}
+
+void handle_com_command(DeviceInfo *dev_info, uint8_t *buffer, uint16_t length) {
+    uint8_t ep_id = dev_info->last_ep;
+
+    if (ep_id == 0x00) {
+        if (logger && logger->current_level >= DEBUG) {
+            const char *msg = "Invalid last_ep value. Command not handled.";
+            log_message(DEBUG, __func__, (const uint8_t *)msg, strlen(msg));
+        }
+        return;
+    }
+
+    EndpointDescriptor *endpoint = find_endpoint_by_id(ep_id);
+    if (endpoint == NULL) {
+        if (logger && logger->current_level >= ERROR) {
+            log_message(ERROR, __func__,
+                        (const uint8_t *)"Failed to find EndpointDescriptor for last_ep.", 46);
+        }
+        return;
+    }
+
+    if (!add_to_queue(0, ep_id, buffer, length, true, false)) {
+        if (logger && logger->current_level >= ERROR) {
+            const char *error_msg = "Failed to add COM command to queue.";
+            log_message(ERROR, __func__, (const uint8_t *)error_msg, strlen(error_msg));
+        }
+    }
+}
+
+void clear_button_in_last_cached_frame(EndpointDescriptor *endpoint, MouseButtons button_enum) {
+    if (!endpoint || !endpoint->mouse_report_data) {
+        log_message(ERROR, __func__,
+                    (const uint8_t *)"[ERROR] Invalid endpoint or mouse_report_data is NULL", 60);
+        return;
+    }
+    if (button_enum < BUTTON_LEFT || button_enum > MAX_BUTTONS) {
+        log_message(WARNING, __func__,
+                    (const uint8_t *)"[WARNING] button_enum out of range in clear_button_in_last_cached_frame",
+                    70);
+        return;
+    }
+
+    MouseReportData *mouse_data = endpoint->mouse_report_data;
+    uint16_t offset_shift_bits = endpoint->has_report_id ? 8 : 0;
+    uint16_t button_index = button_enum - 1;
+
+    uint16_t effective_offset_bits = mouse_data->button_offsets[button_index] + offset_shift_bits;
+    clear_bit_in_buffer(last_cached_frame.data, last_cached_frame.length, effective_offset_bits);
+}
+
+
+// We still use this for final commit
+void commit_frame_changes_with_cached_frame(uint8_t ep_num, EndpointDescriptor *ep_desc) {
+    const uint8_t busid = 0;
+    safe_commit_frame_changes(busid, ep_num, ep_desc, NULL, 0);
+}
+
+static bool mouse_has_pending_changes(const MouseReportData *mouse_data)
+{
+    if (!mouse_data) {
+        return false;
+    }
+
+    if (mouse_data->pending_x_move != 0 ||
+        mouse_data->pending_y_move != 0 ||
+        mouse_data->pending_wheel_move != 0)
+    {
+        return true;
+    }
+    if (mouse_data->axis_lock_x != 0 || mouse_data->axis_lock_y != 0) {
+        return true;
+    }
+
+    // Use size_t for these loops, fix off-by-one
+    for (size_t btn = 0; btn < MAX_BUTTONS; btn++) {
+        if (mouse_data->button_locks[btn] == 1) {
+            return true;
+        }
+    }
+    for (size_t btn = 0; btn < MAX_BUTTONS; btn++) {
+        if (mouse_data->button_states[btn] != mouse_data->actual_button_states[btn]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void handle_endpoint_transfer(const uint8_t *data, uint16_t length)
+{
+    if (logger && logger->current_level >= DEBUG) {
+        // ...
+    }
+
+    uint8_t busid      = data[0];
+    uint8_t ep_address = data[1];
+    uint8_t ep_num     = ep_address & 0x0F;
+
+    if (ep_num >= MAX_ENDPOINTS) {
+        // log...
+        return;
+    }
+
+    int desc_indices[MAX_DESCRIPTOR_ENTRIES];
+    int num_descriptors = get_endpoint_descriptors(ep_num, desc_indices, MAX_DESCRIPTOR_ENTRIES);
+
+    uint16_t data_offset = 2;
+    uint16_t copy_length = (length > data_offset) ? (length - data_offset) : 0;
+    const uint8_t *input_data = (copy_length > 0) ? &data[data_offset] : NULL;
+
+    for (int i = 0; i < num_descriptors; i++) {
+        int desc_index = desc_indices[i];
+        EndpointDescriptor *ep_desc = &endpoint_descriptors[desc_index];
+        if (!ep_desc) {
+            continue;
+        }
+
+        // Non-mouse => pass directly, no last_cached_frame update
+        if (!ep_desc->mouse_report_data) {
+            if (input_data && copy_length > 0) {
+                add_to_queue(busid, ep_address, input_data, copy_length, true, false);
+            }
+            continue;  // important: do NOT update last_cached_frame for non-mouse
+        }
+
+        // If it's a mouse:
+        MouseReportData *mouse_data = ep_desc->mouse_report_data;
+        Get_Actual_button_states(mouse_data, input_data, copy_length,
+                                 ep_desc->has_report_id ? 8 : 0);
+        memcpy(mouse_data->actual_button_states,
+               mouse_data->cached_button_states,
+               sizeof(mouse_data->actual_button_states));
+
+        int mouse_idx = ep_desc->associated_mouse_index;
+        if (mouse_idx >= 0) {
+            // Activate (deactivate old one) if different
+            activate_mouse(mouse_idx);
+        }
+
+        // If no changes => pass input through + update last_cached_frame
+        if (!mouse_has_pending_changes(mouse_data)) {
+            if (input_data && copy_length > 0) {
+                add_to_queue(busid, ep_address, input_data, copy_length, true, false);
+
+                if (copy_length <= MAX_DESCRIPTOR_SIZE) {
+                    memcpy(last_cached_frame.data, input_data, copy_length);
+                    last_cached_frame.length = copy_length;
+                }
+            }
+            continue;
+        }
+
+        // If there are changes => standard commit
+        safe_commit_frame_changes(busid, ep_num, ep_desc, input_data, copy_length);
+
+        // Optional call
+        km_get_all_catches(ep_desc);
+    }
+}
+
+void safe_commit_frame_changes(uint8_t busid, uint8_t ep_num,
+                               EndpointDescriptor *ep_desc,
+                               const uint8_t *input_data, uint16_t input_length)
+{
+    // NOTE: We keep non-blocking here as you requested no changes to #5
+    if (xSemaphoreTake(frame_semaphore, 0) != pdTRUE) {
+        // log error...
+        return;
+    }
+
+    do {
+        commit_frame_changes(busid, ep_num, ep_desc, input_data, input_length);
+    } while (0);
+
+    xSemaphoreGive(frame_semaphore);
+}
+
+bool is_frame_empty(const uint8_t *buffer, uint16_t length) {
+    for (uint16_t i = 0; i < length; i++) {
+        if (buffer[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void commit_frame_changes(uint8_t busid, uint8_t ep_num,
+                          EndpointDescriptor *ep_desc,
+                          const uint8_t *input_data, uint16_t input_length)
+{
+    // Build local final buffer
+    uint8_t final_buffer[MAX_DESCRIPTOR_SIZE];
+    memset(final_buffer, 0, sizeof(final_buffer));
+
+    const uint8_t *base_frame = (input_data && input_length > 0)
+                                  ? input_data
+                                  : last_cached_frame.data;
+    uint16_t base_length = (input_data && input_length > 0)
+                                ? input_length
+                                : last_cached_frame.length;
+
+    uint16_t length_to_copy = (base_length < MAX_DESCRIPTOR_SIZE)
+                                ? base_length
+                                : MAX_DESCRIPTOR_SIZE;
+    memcpy(final_buffer, base_frame, length_to_copy);
+
+    bool frame_is_empty_local = apply_locks_and_changes(ep_desc, final_buffer, length_to_copy);
+
+    // Find mouse index
+    int mouse_index = -1;
+    for (int i = 0; i < MAX_MICE; i++) {
+        if (g_mice[i].ep_desc == ep_desc) {
+            mouse_index = i;
+            break;
+        }
+    }
+    if (mouse_index == -1) {
+        // log error ...
+        return;
+    }
+
+    if (frame_is_empty_local && g_mice[mouse_index].last_frame_was_empty) {
+        // skip sending
+        return;
+    }
+    // Update
+    g_mice[mouse_index].last_frame_was_empty = frame_is_empty_local;
+
+    // Update last_cached_frame
+    memcpy(last_cached_frame.data, final_buffer, length_to_copy);
+    last_cached_frame.length = length_to_copy;
+
+    add_to_queue(busid, ep_num, final_buffer, length_to_copy, false, true);
+}
+
+static bool get_bit_from_buffer(const uint8_t *buffer, size_t buffer_size, size_t bit_pos)
+{
+    if (!buffer || bit_pos >= buffer_size * 8) {
+        return false;
+    }
+    size_t byte_pos = bit_pos / 8;
+    size_t bit_in_byte = bit_pos % 8;
+    return (buffer[byte_pos] & (1 << bit_in_byte)) != 0;
+}
+
+void zero_axis_in_buffer(uint8_t *buffer, size_t buffer_length,
+                         uint16_t bit_offset, uint8_t axis_size_bits)
+{
+    if (!buffer) {
+        return;
+    }
+    uint16_t end_bit = bit_offset + axis_size_bits;
+    for (uint16_t bit_pos = bit_offset; bit_pos < end_bit; bit_pos++) {
+        if (bit_pos >= buffer_length * 8) {
+            break;
+        }
+        size_t byte_index = bit_pos / 8;
+        uint8_t bit_index = bit_pos % 8;
+        buffer[byte_index] &= ~(1 << bit_index);
+    }
+}
+
+#define WRITE_AXIS_VALUE(buffer, buffer_length, offset, size, value, axisName) \
+  do { \
+      int16_t tmpVal = (int16_t)(value); \
+      uint16_t mask = (1 << (size)) - 1; \
+      uint16_t shifted = tmpVal & mask; \
+      for (uint8_t __b = 0; __b < (size); __b++) { \
+          uint16_t __bitPos = (offset) + __b; \
+          if (__bitPos >= (buffer_length) * 8) break; \
+          size_t __byteIndex = __bitPos / 8; \
+          uint8_t __bitIndex = __bitPos % 8; \
+          uint8_t __bitVal = (shifted & (1 << __b)) ? 1 : 0; \
+          if (__bitVal) \
+              buffer[__byteIndex] |= (1 << __bitIndex); \
+          else \
+              buffer[__byteIndex] &= ~(1 << __bitIndex); \
+      } \
+  } while(0)
+
+bool apply_locks_and_changes(EndpointDescriptor *ep_desc,
+                             uint8_t *buffer, uint16_t buffer_length)
+{
+    if (!ep_desc || !ep_desc->mouse_report_data) {
+        return false;
+    }
+
+    MouseReportData *mouse_data = ep_desc->mouse_report_data;
+    uint16_t offset_shift_bits = (ep_desc->has_report_id) ? 8 : 0;
+
+    // X Axis
+    if (mouse_data->axis_lock_x) {
+        zero_axis_in_buffer(buffer, buffer_length,
+                            mouse_data->x_offset + offset_shift_bits,
+                            mouse_data->x_size);
+    }
+    else if (mouse_data->pending_x_move != 0) {
+        WRITE_AXIS_VALUE(buffer, buffer_length,
+                         mouse_data->x_offset + offset_shift_bits,
+                         mouse_data->x_size,
+                         mouse_data->pending_x_move, "X");
+        mouse_data->pending_x_move = 0;
+    }
+
+    // Y Axis
+    if (mouse_data->axis_lock_y) {
+        zero_axis_in_buffer(buffer, buffer_length,
+                            mouse_data->y_offset + offset_shift_bits,
+                            mouse_data->y_size);
+    }
+    else if (mouse_data->pending_y_move != 0) {
+        WRITE_AXIS_VALUE(buffer, buffer_length,
+                         mouse_data->y_offset + offset_shift_bits,
+                         mouse_data->y_size,
+                         mouse_data->pending_y_move, "Y");
+        mouse_data->pending_y_move = 0;
+    }
+
+    // Wheel
+    if (mouse_data->pending_wheel_move != 0) {
+        WRITE_AXIS_VALUE(buffer, buffer_length,
+                         mouse_data->wheel_offset + offset_shift_bits,
+                         mouse_data->wheel_size,
+                         mouse_data->pending_wheel_move, "Wheel");
+        mouse_data->pending_wheel_move = 0;
+    }
+
+    // Buttons
+    for (size_t btn = 0; btn < MAX_BUTTONS; btn++) {
+        bool locked        = (mouse_data->button_locks[btn] == 1);
+        bool local_pressed = (mouse_data->button_states[btn] == 1);
+
+        uint16_t bit_offset = mouse_data->button_offsets[btn] + offset_shift_bits;
+        bool host_pressed   = get_bit_from_buffer(buffer, buffer_length, bit_offset);
+
+        bool final_pressed;
+        if (locked) {
+            final_pressed = false;
+        }
+        else if (local_pressed) {
+            final_pressed = true;
+        }
+        else {
+            final_pressed = host_pressed;
+        }
+
+        if (final_pressed) {
+            set_bit_in_buffer(buffer, buffer_length, bit_offset);
+        } else {
+            clear_bit_in_buffer(buffer, buffer_length, bit_offset);
+        }
+    }
+
+    bool frame_is_empty_local = is_frame_empty(buffer, buffer_length);
+    return frame_is_empty_local;
+}
