@@ -1,0 +1,36 @@
+{
+    "Current_MAKCU_Version": "MAKCU_V1.3.exe",
+    "Left_Firmware": [
+        "MAKCU_LEFT.bin",
+        "MAKCU_LEFT_V.12.bin",
+        "MAKCU_LEFT_V.13.bin",
+        "MAKCU_LEFT_V.14.bin",
+        "MAKCU_LEFT_V.15.bin"
+    ],
+    "Right_Firmware": [
+        "MAKCU_RIGHT.bin",
+        "MAKCU_RIGHT_V1.2.bin",
+        "MAKCU_RIGHT_V1.3.bin",
+        "MAKCU_RIGHT_V1.4.bin",
+        "MAKCU_RIGHT_V1.5.bin"
+    ],
+    "Saved_Window": {},
+    "mice": {
+        "Razer": [
+            [
+                "Razer DeathAdder Essential",
+                "working"
+            ]
+        ],
+        "Logitech": [
+            [
+                "USB Receiver",
+                "working"
+            ],
+            [
+                "G Pro Wireless Gaming Mouse",
+                "working"
+            ]
+        ]
+    }
+}
