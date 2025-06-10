@@ -1,0 +1,7 @@
+## IDF Component Manager Manifest File
+dependencies:
+  cherry-embedded/cherryusb: "^1.4.2"
+  espressif/led_strip: "^2.4.1"
+  idf:
+    version: ">=4.1.0"
+

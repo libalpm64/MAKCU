@@ -1,0 +1,49 @@
+idf_component_register(
+    SRCS 
+        "main.c"
+        "components/Commands/Commands.c"
+        "components/Commands_KM/Commands_KM.c"
+        "components/Mouse_Commit/Mouse_Commit.c"
+        "components/MouseHandlers/MouseHandlers.c"
+        "components/Keyboard_Commit/Keyboard_Commit.c"
+        "components/keyboardHandlers/keyboardHandlers.c"
+        "components/E_Fuse/e_fuse.c"
+        "components/Parse/parse.c"
+        "components/RGB/RGB.c"
+        "components/Storage/storage.c"
+        "components/UART/ring.c"
+        "components/UART/uart1.c"
+        "components/UART/uart0.c"
+        "components/USB/usb_dev.c"
+        "components/makcu_api/makcu_api.c"
+        "components/w5500/w5500.c"
+
+
+    INCLUDE_DIRS
+        "."
+        "components/Commands"
+        "components/Commands_KM"
+        "components/Mouse_Commit"
+        "components/MouseHandlers"
+        "components/Keyboard_Commit"
+        "components/keyboardHandlers"
+        "components/E_Fuse"
+        "components/Parse"
+        "components/RGB"
+        "components/Storage"
+        "components/UART"
+        "components/USB"
+        "components/w5500"
+        "components/makcu_api/"
+    WHOLE_ARCHIVE ON
+    REQUIRES 
+        driver
+        log
+        nvs_flash
+        efuse
+        esp_timer
+        esp_netif 
+        esp_event 
+        esp_eth 
+        mbedtls
+)

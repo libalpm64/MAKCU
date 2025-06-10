@@ -1,0 +1,36 @@
+dependencies:
+  cherry-embedded/cherryusb:
+    component_hash: d8bb4f3174d867ee1ebdc59687d0ccdff3179db87d8abc806fd5b22826c36267
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32p4
+    version: 1.4.2
+  espressif/led_strip:
+    component_hash: 28c6509a727ef74925b372ed404772aeedf11cce10b78c3f69b3c66799095e2d
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 2.5.5
+  idf:
+    source:
+      type: idf
+    version: 5.4.1
+direct_dependencies:
+- cherry-embedded/cherryusb
+- espressif/led_strip
+- idf
+manifest_hash: 6917e97634cf91d24928ea2e96790b255a97e2023ec84d1a1a0a9c4def36b321
+target: esp32s3
+version: 2.0.0

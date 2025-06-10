@@ -1,0 +1,780 @@
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO.Ports;
+using System.Management;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.Versioning;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace UdpSerialPortForwarder;
+
+[SupportedOSPlatform("windows")]
+internal class Program
+{
+    private static IPEndPoint? _lastUdpEndpoint = null;
+    private static UdpClient? _udpClient = null;
+    private static SerialPort? _serialPort = null;
+
+    // A thread-safe queue for complete UDP frames.
+    private static readonly ConcurrentQueue<byte[]> _frameQueue = new();
+    // A semaphore to signal when a frame is available.
+    private static readonly SemaphoreSlim _frameSignal = new(0);
+    // Stores the tick count when the last frame was sent.
+    private static long _lastFrameSentTicks = 0;
+
+    static async Task Main(string[] args)
+    {
+        Console.WriteLine("Starting optimized UDP-SerialPort Forwarder...");
+        Console.WriteLine($"Stopwatch.Frequency = {Stopwatch.Frequency} ticks per second.");
+
+        // Device search for COM port.
+        var targetVid = "1A86";
+        var targetPid = "55D3";
+        Console.WriteLine($"Searching for device with VID_{targetVid} and PID_{targetPid}...");
+        var comPort = FindComPort(targetVid, targetPid);
+        if (string.IsNullOrEmpty(comPort))
+        {
+            Console.WriteLine("Target device not found.");
+            return;
+        }
+        Console.WriteLine($"Found device on: {comPort}");
+
+        var baudRate = 4000000; // 4 Mbps
+        _serialPort = new SerialPort(comPort, baudRate, Parity.None, 8, StopBits.One)
+        {
+            ReadBufferSize = 4096,
+            WriteBufferSize = 4096,
+            Handshake = Handshake.None
+        };
+        _serialPort.DataReceived += SerialPort_DataReceived;
+        try
+        {
+            _serialPort.Open();
+            Console.WriteLine($"Opened SerialPort {comPort} at {baudRate} baud.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("Error opening SerialPort: " + ex.Message);
+            return;
+        }
+
+        // Initialize the UDP client.
+        var udpPort = 4041;
+        _udpClient = new UdpClient(udpPort);
+        Console.WriteLine($"UDP server listening on port {udpPort}.");
+
+        // Start processing the UDP frame queue in the background.
+        _ = Task.Run(ProcessFrameQueue);
+
+        // UDP receive loop: check each received datagram to see if it's a command or a frame.
+        while (true)
+        {
+            try
+            {
+                var udpResult = await _udpClient.ReceiveAsync();
+                Console.WriteLine($"[UDP RX] Received {udpResult.Buffer.Length} bytes from {udpResult.RemoteEndPoint}");
+                var receivedText = Encoding.ASCII.GetString(udpResult.Buffer).Trim();
+                if (receivedText.StartsWith("kmNet_"))
+                {
+                    // Process command in a separate task.
+                    _ = Task.Run(() => ProcessUdpCommand(udpResult.Buffer, udpResult.RemoteEndPoint));
+                }
+                else
+                {
+                    // Assume it's a data frame for the COM port.
+                    _lastUdpEndpoint = udpResult.RemoteEndPoint;
+                    _frameQueue.Enqueue(udpResult.Buffer);
+                    Console.WriteLine($"[Buffer] Enqueued frame: {BitConverter.ToString(udpResult.Buffer)}");
+                    _frameSignal.Release();
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Error in UDP receive loop: " + ex.Message);
+            }
+        }
+    }
+
+    // Processes the frame queue by writing each frame to the COM port immediately.
+    private static async Task ProcessFrameQueue()
+    {
+        while (true)
+        {
+            await _frameSignal.WaitAsync();
+            if (_frameQueue.TryDequeue(out var frame))
+            {
+                if (_serialPort is not null && _serialPort.IsOpen)
+                {
+                    _lastFrameSentTicks = Stopwatch.GetTimestamp();
+                    _serialPort.Write(frame, 0, frame.Length);
+                    Console.WriteLine($"[COM TX] Sent frame: {BitConverter.ToString(frame)}");
+                }
+            }
+        }
+    }
+
+    // Event handler: when data is received from the COM port, measure turnaround and forward via UDP.
+    private static void SerialPort_DataReceived(object sender, SerialDataReceivedEventArgs e)
+    {
+        try
+        {
+            if (_serialPort is null || !_serialPort.IsOpen)
+                return;
+
+            var bytesToRead = _serialPort.BytesToRead;
+            var buffer = new byte[bytesToRead];
+            var bytesRead = _serialPort.Read(buffer, 0, bytesToRead);
+            var currentTicks = Stopwatch.GetTimestamp();
+
+            // Print raw COM RX data.
+            Console.WriteLine($"[COM RX] Raw bytes: {BitConverter.ToString(buffer, 0, bytesRead)}");
+
+            if (_lastFrameSentTicks != 0)
+            {
+                var diffTicks = currentTicks - _lastFrameSentTicks;
+                var diffMicros = diffTicks * 1_000_000.0 / Stopwatch.Frequency;
+                Console.WriteLine($"[COM RX] Received {bytesRead} bytes in {diffMicros:F0} µs.");
+                _lastFrameSentTicks = 0;
+            }
+            else
+            {
+                Console.WriteLine($"[COM RX] Received {bytesRead} bytes.");
+            }
+
+            if (_lastUdpEndpoint is not null && _udpClient is not null)
+            {
+                _udpClient.Send(buffer, bytesRead, _lastUdpEndpoint);
+                Console.WriteLine($"[UDP TX] Sent {bytesRead} bytes to {_lastUdpEndpoint}");
+            }
+            else
+            {
+                Console.WriteLine("[UDP TX] No known UDP endpoint.");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("Error in DataReceived event: " + ex.Message);
+        }
+    }
+
+    // Processes incoming UDP commands.
+    private static async Task ProcessUdpCommand(byte[] data, IPEndPoint remote)
+    {
+        var commandText = Encoding.ASCII.GetString(data).Trim();
+        Console.WriteLine($"[CMD RX] {commandText} from {remote}");
+
+        // Split command by whitespace.
+        var tokens = commandText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0)
+            return;
+
+        var commandName = tokens[0];
+        int responseCode;
+        var responseMessage = "";
+
+        switch (commandName)
+        {
+            /* Initialization / Configuration */
+            case "kmNet_init":
+                if (tokens.Length < 4)
+                {
+                    responseMessage = "Error: kmNet_init requires 3 parameters (ip, port, mac)";
+                    responseCode = -1;
+                }
+                else
+                {
+                    var ip = tokens[1];
+                    var port = tokens[2];
+                    var mac = tokens[3];
+                    Console.WriteLine($"[CMD] kmNet_init called with ip={ip}, port={port}, mac={mac}");
+                    responseCode = 0;
+                }
+                break;
+
+            case "kmNet_setconfig":
+                if (tokens.Length < 3)
+                {
+                    responseMessage = "Error: kmNet_setconfig requires 2 parameters (ip, port)";
+                    responseCode = -1;
+                }
+                else
+                {
+                    var ip = tokens[1];
+                    var port = tokens[2];
+                    Console.WriteLine($"[CMD] kmNet_setconfig called with ip={ip}, port={port}");
+                    responseCode = 0;
+                }
+                break;
+
+            case "kmNet_debug":
+                if (tokens.Length < 3)
+                {
+                    responseMessage = "Error: kmNet_debug requires 2 parameters (port, enable)";
+                    responseCode = -1;
+                }
+                else
+                {
+                    var port = tokens[1];
+                    var enable = tokens[2];
+                    Console.WriteLine($"[CMD] kmNet_debug called with port={port}, enable={enable}");
+                    responseCode = 0;
+                }
+                break;
+
+            /* Mouse Control */
+            case "kmNet_mouse_move":
+                if (tokens.Length < 3)
+                {
+                    responseMessage = "Error: kmNet_mouse_move requires 2 parameters (x, y)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mmx) && int.TryParse(tokens[2], out var mmy))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mouse_move called with x={mmx}, y={mmy}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameters for kmNet_mouse_move";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mouse_left":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mouse_left requires 1 parameter (isdown)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var ml))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mouse_left called with isdown={ml}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mouse_left";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mouse_middle":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mouse_middle requires 1 parameter (isdown)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mmid))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mouse_middle called with isdown={mmid}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mouse_middle";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mouse_right":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mouse_right requires 1 parameter (isdown)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mr))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mouse_right called with isdown={mr}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mouse_right";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mouse_wheel":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mouse_wheel requires 1 parameter (wheel)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mw))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mouse_wheel called with wheel={mw}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mouse_wheel";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mouse_all":
+                if (tokens.Length < 5)
+                {
+                    responseMessage = "Error: kmNet_mouse_all requires 4 parameters (button, x, y, wheel)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var btn) &&
+                         int.TryParse(tokens[2], out var max) &&
+                         int.TryParse(tokens[3], out var may) &&
+                         int.TryParse(tokens[4], out var mwh))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mouse_all called with button={btn}, x={max}, y={may}, wheel={mwh}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameters for kmNet_mouse_all";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mouse_move_auto":
+                if (tokens.Length < 4)
+                {
+                    responseMessage = "Error: kmNet_mouse_move_auto requires 3 parameters (x, y, ms)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mmaX) &&
+                         int.TryParse(tokens[2], out var mmaY) &&
+                         int.TryParse(tokens[3], out var mmaMs))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mouse_move_auto called with x={mmaX}, y={mmaY}, ms={mmaMs}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameters for kmNet_mouse_move_auto";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mouse_move_beizer":
+                if (tokens.Length < 8)
+                {
+                    responseMessage = "Error: kmNet_mouse_move_beizer requires 7 parameters (x, y, ms, x1, y1, x2, y2)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var bmx) &&
+                         int.TryParse(tokens[2], out var bmy) &&
+                         int.TryParse(tokens[3], out var bms) &&
+                         int.TryParse(tokens[4], out var bx1) &&
+                         int.TryParse(tokens[5], out var by1) &&
+                         int.TryParse(tokens[6], out var bx2) &&
+                         int.TryParse(tokens[7], out var by2))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mouse_move_beizer called with x={bmx}, y={bmy}, ms={bms}, x1={bx1}, y1={by1}, x2={bx2}, y2={by2}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameters for kmNet_mouse_move_beizer";
+                    responseCode = -1;
+                }
+                break;
+
+            /* Keyboard Control */
+            case "kmNet_keydown":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_keydown requires 1 parameter (vk_key)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var kd))
+                {
+                    Console.WriteLine($"[CMD] kmNet_keydown called with vk_key={kd}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_keydown";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_keyup":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_keyup requires 1 parameter (vk_key)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var ku))
+                {
+                    Console.WriteLine($"[CMD] kmNet_keyup called with vk_key={ku}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_keyup";
+                    responseCode = -1;
+                }
+                break;
+
+            /* Device Control */
+            case "kmNet_reboot":
+                Console.WriteLine("[CMD] kmNet_reboot called");
+                responseCode = 0;
+                break;
+
+            /* Monitoring */
+            case "kmNet_monitor":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_monitor requires 1 parameter (port)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var monPort))
+                {
+                    Console.WriteLine($"[CMD] kmNet_monitor called with port={monPort}");
+                    // Placeholder for opening a monitoring port.
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_monitor";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_monitor_mouse_left":
+                Console.WriteLine("[CMD] kmNet_monitor_mouse_left called");
+                responseCode = 0;
+                break;
+
+            case "kmNet_monitor_mouse_middle":
+                Console.WriteLine("[CMD] kmNet_monitor_mouse_middle called");
+                responseCode = 0;
+                break;
+
+            case "kmNet_monitor_mouse_right":
+                Console.WriteLine("[CMD] kmNet_monitor_mouse_right called");
+                responseCode = 0;
+                break;
+
+            case "kmNet_monitor_mouse_side1":
+                Console.WriteLine("[CMD] kmNet_monitor_mouse_side1 called");
+                responseCode = 0;
+                break;
+
+            case "kmNet_monitor_mouse_side2":
+                Console.WriteLine("[CMD] kmNet_monitor_mouse_side2 called");
+                responseCode = 0;
+                break;
+
+            case "kmNet_monitor_keyboard":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_monitor_keyboard requires 1 parameter (vkey)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mk))
+                {
+                    Console.WriteLine($"[CMD] kmNet_monitor_keyboard called with vkey={mk}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_monitor_keyboard";
+                    responseCode = -1;
+                }
+                break;
+
+            /* Masking */
+            case "kmNet_mask_mouse_left":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mask_mouse_left requires 1 parameter (enable)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mml))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mask_mouse_left called with enable={mml}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mask_mouse_left";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mask_mouse_right":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mask_mouse_right requires 1 parameter (enable)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mmr))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mask_mouse_right called with enable={mmr}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mask_mouse_right";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mask_mouse_middle":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mask_mouse_middle requires 1 parameter (enable)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mmm))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mask_mouse_middle called with enable={mmm}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mask_mouse_middle";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mask_mouse_side1":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mask_mouse_side1 requires 1 parameter (enable)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mms1))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mask_mouse_side1 called with enable={mms1}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mask_mouse_side1";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mask_mouse_side2":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mask_mouse_side2 requires 1 parameter (enable)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mms2))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mask_mouse_side2 called with enable={mms2}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mask_mouse_side2";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mask_mouse_x":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mask_mouse_x requires 1 parameter (enable)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mmxFlag))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mask_mouse_x called with enable={mmxFlag}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mask_mouse_x";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mask_mouse_y":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mask_mouse_y requires 1 parameter (enable)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mmyFlag))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mask_mouse_y called with enable={mmyFlag}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mask_mouse_y";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mask_mouse_wheel":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mask_mouse_wheel requires 1 parameter (enable)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mmwFlag))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mask_mouse_wheel called with enable={mmwFlag}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mask_mouse_wheel";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_mask_keyboard":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_mask_keyboard requires 1 parameter (vkey)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var mkb))
+                {
+                    Console.WriteLine($"[CMD] kmNet_mask_keyboard called with vkey={mkb}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_mask_keyboard";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_unmask_keyboard":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_unmask_keyboard requires 1 parameter (vkey)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var umkb))
+                {
+                    Console.WriteLine($"[CMD] kmNet_unmask_keyboard called with vkey={umkb}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_unmask_keyboard";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_unmask_all":
+                Console.WriteLine("[CMD] kmNet_unmask_all called");
+                responseCode = 0;
+                break;
+
+            /* LCD Display */
+            case "kmNet_lcd_color":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_lcd_color requires 1 parameter (rgb565)";
+                    responseCode = -1;
+                }
+                else if (int.TryParse(tokens[1], out var rgb565))
+                {
+                    Console.WriteLine($"[CMD] kmNet_lcd_color called with rgb565={rgb565}");
+                    responseCode = 0;
+                }
+                else
+                {
+                    responseMessage = "Error: Invalid parameter for kmNet_lcd_color";
+                    responseCode = -1;
+                }
+                break;
+
+            case "kmNet_lcd_picture_bottom":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_lcd_picture_bottom requires 1 parameter (buff_128_80)";
+                    responseCode = -1;
+                }
+                else
+                {
+                    var buffBottom = tokens[1];
+                    Console.WriteLine($"[CMD] kmNet_lcd_picture_bottom called with buff_128_80={buffBottom}");
+                    responseCode = 0;
+                }
+                break;
+
+            case "kmNet_lcd_picture":
+                if (tokens.Length < 2)
+                {
+                    responseMessage = "Error: kmNet_lcd_picture requires 1 parameter (buff_128_160)";
+                    responseCode = -1;
+                }
+                else
+                {
+                    var buffPic = tokens[1];
+                    Console.WriteLine($"[CMD] kmNet_lcd_picture called with buff_128_160={buffPic}");
+                    responseCode = 0;
+                }
+                break;
+
+            default:
+                responseMessage = $"Error: Unknown command {commandName}";
+                responseCode = -1;
+                break;
+        }
+
+        var fullResponse = string.IsNullOrEmpty(responseMessage) ? $"Response: {responseCode}" : responseMessage;
+        var responseBytes = Encoding.ASCII.GetBytes(fullResponse);
+        try
+        {
+            await _udpClient!.SendAsync(responseBytes, responseBytes.Length, remote);
+            Console.WriteLine($"[CMD Response] Sent response '{fullResponse}' to {remote}");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("Error sending UDP response: " + ex.Message);
+        }
+    }
+
+    // Finds the COM port matching the given VID and PID.
+    private static string? FindComPort(string targetVid, string targetPid)
+    {
+        try
+        {
+            Console.WriteLine("Searching for COM ports matching the target device...");
+            using var searcher = new ManagementObjectSearcher("SELECT * FROM Win32_PnPEntity WHERE Name LIKE '%(COM%'");
+            foreach (var queryObj in searcher.Get())
+            {
+                var pnpId = queryObj["PNPDeviceID"]?.ToString();
+                if (!string.IsNullOrEmpty(pnpId) &&
+                    pnpId.IndexOf("VID_" + targetVid, StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    pnpId.IndexOf("PID_" + targetPid, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    var name = queryObj["Name"]?.ToString();
+                    if (!string.IsNullOrEmpty(name))
+                    {
+                        var start = name.IndexOf("(COM", StringComparison.OrdinalIgnoreCase);
+                        if (start >= 0)
+                        {
+                            var end = name.IndexOf(")", start);
+                            if (end > start)
+                            {
+                                var comPort = name.Substring(start + 1, end - start - 1);
+                                Console.WriteLine("Device found on " + comPort);
+                                return comPort;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("Error during COM port search: " + ex.Message);
+        }
+        return null;
+    }
+}
