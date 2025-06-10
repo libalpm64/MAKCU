@@ -1,0 +1,26 @@
+dependencies:
+  cherry-embedded/cherryusb:
+    component_hash: 818bcc007f57634e3897ff6ba5a37cd492df56e4953d95959de3f07a8aad1557
+    dependencies:
+    - name: idf
+      registry_url: https://components.espressif.com
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32p4
+    version: 1.4.0~3
+  idf:
+    source:
+      type: idf
+    version: 5.3.1
+direct_dependencies:
+- cherry-embedded/cherryusb
+- idf
+manifest_hash: de9276fc45ad06b7c3a76d0861671316c7b0fbd45aa8b57b52c78c68b5c5fc14
+target: esp32s3
+version: 2.0.0
